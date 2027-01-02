@@ -212,6 +212,13 @@ spec:
                   - url
                   type: object
                 type: array
+              syncedSources:
+                description: |-
+                  SyncedSources are the sources that this resource may have written to Pi-hole.
+                  Those no longer in spec.sources are removed from Pi-hole on the next sync.
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true

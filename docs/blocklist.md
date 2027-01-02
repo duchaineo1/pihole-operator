@@ -29,8 +29,9 @@ If a sync does not reach every Pi-hole pod, for example because one is restartin
 retried after 30 seconds. Until then the `Available` condition is `False` with reason
 `PartiallyApplied` or `ApplyFailed`.
 
-Deleting a `Blocklist` removes its sources from Pi-hole. If a pod cannot be reached, the
-removal is retried for up to 5 minutes before the resource is released.
+Deleting a `Blocklist`, or removing a URL from `sources`, removes those lists from Pi-hole.
+Lists that another `Blocklist` still uses, or that you added in the web UI, are kept. If a pod cannot be reached, the
+removal is retried every 30 seconds. A deleted resource is released after 5 minutes at most.
 
 ## Cross-namespace targeting
 

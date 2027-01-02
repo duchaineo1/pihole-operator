@@ -500,6 +500,47 @@ var _ = Describe("Blocklist Controller", func() {
 		})
 	})
 
+	Context("Sources dropped from the spec", func() {
+		BeforeEach(func() { setupPihole() })
+		AfterEach(func() { cleanupPihole() })
+
+		const keep, drop, shared = "https://keep.com/l.txt", "https://drop.com/l.txt", "https://shared.com/l.txt"
+
+		It("should delete them, retry failures, and spare those of other Blocklists", func() {
+			mock.existingLists = []PiholeListResponse{
+				{Address: keep, Enabled: true}, {Address: drop, Enabled: true}, {Address: shared, Enabled: true},
+				{Address: "https://byhand.com/l.txt", Enabled: true},
+			}
+			nn := createBlocklist("bl-drop", cachev1alpha1.BlocklistSpec{Sources: []string{keep, drop, shared}, Enabled: true, SyncInterval: 60})
+			defer deleteBlocklist(nn)
+			other := createBlocklist("bl-drop-other", cachev1alpha1.BlocklistSpec{Sources: []string{shared}, Enabled: true, SyncInterval: 60, TargetNamespaces: []string{"*"}})
+			defer deleteBlocklist(other)
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.gravityCalls).To(BeZero())
+
+			bl := &cachev1alpha1.Blocklist{}
+			Expect(k8sClient.Get(ctx, nn, bl)).To(Succeed())
+			bl.Spec.Sources = []string{keep}
+			Expect(k8sClient.Update(ctx, bl)).To(Succeed())
+
+			mock.failDelete = true
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+
+			mock.failDelete = false
+			for range 2 { // the second pass has nothing left to do
+				_, err = doReconcile(nn)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(mock.deleteCalls).To(ConsistOf(drop))
+			Expect(mock.gravityCalls).To(Equal(1))
+			Expect(k8sClient.Get(ctx, nn, bl)).To(Succeed())
+			Expect(bl.Status.SyncedSources).To(ConsistOf(keep))
+		})
+	})
+
 	Context("Deletion while Pi-hole cannot be updated", func() {
 		markDeleted := func(nn types.NamespacedName) {
 			_, err := doReconcile(nn)
