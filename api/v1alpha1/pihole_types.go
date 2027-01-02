@@ -100,6 +100,16 @@ type PiholeClusteringConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
 }
 
+// PiholeEncryptedDNSConfig configures encrypted DNS for clients.
+type PiholeEncryptedDNSConfig struct {
+	// Enabled exposes DNS-over-TLS and DNS-over-QUIC (port 853, TCP and UDP) on the
+	// DNS Service. Requires Pi-hole v7; older versions do not answer on that port.
+	// Set serverTLS too, because most clients reject Pi-hole's self-signed certificate.
+	// +optional
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled,omitempty"`
+}
+
 // PiholeSpec defines the desired state of Pihole
 // +kubebuilder:validation:XValidation:rule="!has(self.clustering) || !has(self.clustering.enabled) || !self.clustering.enabled || !has(self.size) || self.size <= 8",message="a Pi-hole cluster can have at most 8 pods"
 type PiholeSpec struct {
@@ -197,6 +207,10 @@ type PiholeSpec struct {
 	// Clustering configures Pi-hole's built-in clustering (Pi-hole v7 or later).
 	// +optional
 	Clustering *PiholeClusteringConfig `json:"clustering,omitempty"`
+
+	// EncryptedDNS exposes DNS-over-TLS and DNS-over-QUIC to clients (Pi-hole v7 or later).
+	// +optional
+	EncryptedDNS *PiholeEncryptedDNSConfig `json:"encryptedDNS,omitempty"`
 }
 
 // PiholeIngress defines Ingress configuration for the Pi-hole web UI

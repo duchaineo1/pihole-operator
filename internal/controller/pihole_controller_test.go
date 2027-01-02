@@ -1186,6 +1186,57 @@ var _ = Describe("Pihole Controller", func() {
 		})
 	})
 
+	Context("Encrypted DNS", func() {
+		var nn types.NamespacedName
+
+		BeforeEach(func() {
+			nn = createPihole("test-encrypted-dns", cachev1alpha1.PiholeSpec{DnsServiceType: "LoadBalancer"})
+		})
+		AfterEach(func() { deletePihole(nn) })
+
+		It("should add and remove the ports without changing the pods or other node ports", func() {
+			svc := &corev1.Service{}
+			sts := &appsv1.StatefulSet{}
+			reconcileWith := func(enabled bool, serviceType string) map[string]corev1.ServicePort {
+				pihole := &cachev1alpha1.Pihole{}
+				Expect(k8sClient.Get(ctx, nn, pihole)).To(Succeed())
+				pihole.Spec.EncryptedDNS = &cachev1alpha1.PiholeEncryptedDNSConfig{Enabled: enabled}
+				pihole.Spec.DnsServiceType = serviceType
+				Expect(k8sClient.Update(ctx, pihole)).To(Succeed())
+				_, err := doReconcile(nn)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nn.Name + "-dns", Namespace: nn.Namespace}, svc)).To(Succeed())
+				Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+				ports := map[string]corev1.ServicePort{}
+				for _, p := range svc.Spec.Ports {
+					ports[p.Name] = p
+				}
+				return ports
+			}
+
+			off := reconcileWith(false, "LoadBalancer")
+			Expect(off).To(HaveLen(2))
+			template := sts.Spec.Template.DeepCopy()
+
+			on := reconcileWith(true, "LoadBalancer")
+			Expect(on).To(HaveLen(4))
+			Expect(on["dot"]).To(And(HaveField("Port", int32(853)), HaveField("Protocol", corev1.ProtocolTCP)))
+			Expect(on["doq"]).To(And(HaveField("Port", int32(853)), HaveField("Protocol", corev1.ProtocolUDP)))
+			Expect(on["dns-udp"]).To(Equal(off["dns-udp"]))
+
+			By("writing nothing when nothing changed")
+			version := svc.ResourceVersion
+			Expect(reconcileWith(true, "LoadBalancer")).To(Equal(on))
+			Expect(svc.ResourceVersion).To(Equal(version))
+
+			By("changing the service type and the ports in one edit")
+			Expect(reconcileWith(false, "ClusterIP")).To(HaveLen(2))
+			Expect(reconcileWith(true, "NodePort")).To(HaveLen(4))
+			Expect(reconcileWith(false, "ClusterIP")).To(HaveLen(2))
+			Expect(sts.Spec.Template.Spec.Containers[0].Ports).To(Equal(template.Spec.Containers[0].Ports))
+		})
+	})
+
 	Context("DNS externalTrafficPolicy", func() {
 		var nn types.NamespacedName
 
