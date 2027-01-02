@@ -154,6 +154,17 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 					continue
 				}
 
+				claimed, err := r.claimedDomains(ctx, whitelist, &pihole)
+				if err != nil {
+					log.Error(err, "Failed to list other whitelists", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+				domains := withoutEntries(mergeEntries(whitelist.Status.SyncedDomains, whitelist.Spec.Domains), claimed)
+				if len(domains) == 0 {
+					continue
+				}
+
 				targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
 				if err != nil {
 					log.Error(err, "Failed to select pods", "pihole", pihole.Name)
@@ -162,7 +173,7 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				}
 
 				for _, target := range targets {
-					if err := r.removeWhitelistFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
+					if err := r.removeWhitelistFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, domains, log); err != nil {
 						log.Error(err, "Failed to remove whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
 						removeErr = err
 					}
@@ -193,8 +204,11 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Add finalizer
 	if !controllerutil.ContainsFinalizer(whitelist, whitelistFinalizer) {
+		// Patch rather than update: an update leaves out "enabled: false", which
+		// the API server then defaults to true.
+		original := whitelist.DeepCopy()
 		controllerutil.AddFinalizer(whitelist, whitelistFinalizer)
-		if err := r.Update(ctx, whitelist); err != nil {
+		if err := r.Patch(ctx, whitelist, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -208,6 +222,15 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			Message: "Starting reconciliation",
 		})
 		_ = r.Status().Update(ctx, whitelist)
+	}
+
+	// Record the domains before writing them, so that one that is removed from the
+	// spec later is known even if this sync is interrupted.
+	if merged := mergeEntries(whitelist.Status.SyncedDomains, whitelist.Spec.Domains); len(merged) != len(whitelist.Status.SyncedDomains) {
+		whitelist.Status.SyncedDomains = merged
+		if err := r.Status().Update(ctx, whitelist); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Apply to all Pihole pods
@@ -228,6 +251,14 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			continue
 		}
 
+		claimed, err := r.claimedDomains(ctx, whitelist, &pihole)
+		if err != nil {
+			log.Error(err, "Failed to list other whitelists", "pihole", pihole.Name)
+			lastError = err
+			continue
+		}
+		dropped := withoutEntries(whitelist.Status.SyncedDomains, whitelist.Spec.Domains, claimed)
+
 		targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
 		if err != nil {
 			log.Error(err, "Failed to select pods", "pihole", pihole.Name)
@@ -236,7 +267,7 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 
 		for _, target := range targets {
-			if err := r.applyWhitelistToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
+			if err := r.applyWhitelistToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, dropped, log); err != nil {
 				log.Error(err, "Failed to apply whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
 				lastError = err
 			} else {
@@ -251,6 +282,7 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if lastError == nil {
 		now := metav1.Now()
 		whitelist.Status.LastSyncTime = &now
+		whitelist.Status.SyncedDomains = whitelist.Spec.Domains
 		domainsCount := len(whitelist.Spec.Domains)
 		if domainsCount > math.MaxInt32 {
 			domainsCount = math.MaxInt32
@@ -343,19 +375,19 @@ func (r *WhitelistReconciler) getPiholePassword(ctx context.Context, pihole *cac
 	return password, nil
 }
 
-func (r *WhitelistReconciler) applyWhitelistToPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+func (r *WhitelistReconciler) applyWhitelistToPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, dropped []string, log logr.Logger) error {
 	defer lockPodLists(cacheKey)()
 
-	err := r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	err := r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, dropped, log)
 	if err != nil && isAuthError(err) {
 		log.Info("Auth error detected in applyWhitelistToPod, invalidating SID and retrying")
 		sharedSIDManager.Invalidate(cacheKey)
-		return r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+		return r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, dropped, log)
 	}
 	return err
 }
 
-func (r *WhitelistReconciler) applyWhitelistToPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+func (r *WhitelistReconciler) applyWhitelistToPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, dropped []string, log logr.Logger) error {
 	sid, err := r.getSID(ctx, httpClient, baseURL, password, cacheKey, log)
 	if err != nil {
 		return fmt.Errorf("failed to get SID: %w", err)
@@ -378,6 +410,11 @@ func (r *WhitelistReconciler) applyWhitelistToPodImpl(ctx context.Context, httpC
 			if existing.Domain == domain {
 				log.Info("Whitelist domain already exists", "domain", domain, "id", existing.ID)
 				found = true
+				if existing.Enabled != whitelist.Spec.Enabled {
+					if err := r.updateWhitelistDomain(ctx, httpClient, baseURL, sid, domain, whitelist, log); err != nil {
+						return fmt.Errorf("failed to update domain %s: %w", domain, err)
+					}
+				}
 				break
 			}
 		}
@@ -389,7 +426,7 @@ func (r *WhitelistReconciler) applyWhitelistToPodImpl(ctx context.Context, httpC
 		}
 	}
 
-	return nil
+	return r.deleteWhitelistDomains(ctx, httpClient, baseURL, sid, dropped, log)
 }
 
 // getWhitelistDomains retrieves current allow-list domains from Pi-hole
@@ -485,47 +522,80 @@ func (r *WhitelistReconciler) addWhitelistDomain(ctx context.Context, httpClient
 		return fmt.Errorf("add failed: status=%d, body=%s", resp.StatusCode, string(body))
 	}
 
-	// Check for processed errors in the response
-	var addResp WhitelistDomainsWrapper
-	if err := json.Unmarshal(body, &addResp); err == nil && addResp.Processed != nil {
-		if len(addResp.Processed.Errors) > 0 {
-			for _, e := range addResp.Processed.Errors {
-				// UNIQUE constraint means it already exists — not a real error
-				if e.Item == domain && e.Error != "" {
-					log.Info("Domain add reported error", "domain", e.Item, "error", e.Error)
-				}
-			}
-		}
-		if len(addResp.Processed.Success) > 0 {
-			log.Info("Successfully added whitelist domain", "domain", domain, "status", resp.StatusCode)
-		}
-	} else {
-		log.Info("Successfully added whitelist domain", "domain", domain, "status", resp.StatusCode)
+	if err := checkProcessed(body); err != nil {
+		return err
 	}
 
+	log.Info("Successfully added whitelist domain", "domain", domain, "status", resp.StatusCode)
 	return nil
 }
 
+// updateWhitelistDomain updates a domain that is already on the allow list
+func (r *WhitelistReconciler) updateWhitelistDomain(ctx context.Context, httpClient *http.Client, baseURL, sid, domain string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+	jsonData, err := json.Marshal(WhitelistDomainRequest{
+		Domain:  domain,
+		Comment: fmt.Sprintf("%s (managed)", whitelist.Spec.Description),
+		Groups:  []int{0},
+		Enabled: whitelist.Spec.Enabled,
+	})
+	if err != nil {
+		return err
+	}
+
+	url := fmt.Sprintf("%s/api/domains/allow/exact/%s", baseURL, urlEncode(domain))
+	req, err := http.NewRequestWithContext(ctx, "PUT", url, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-FTL-SID", sid)
+
+	resp, err := doValidatedHTTPRequest(httpClient, req, true)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
+		if err := checkProcessed(body); err != nil {
+			return err
+		}
+		log.Info("Updated whitelist domain", "domain", domain, "enabled", whitelist.Spec.Enabled)
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return newAuthError(resp.StatusCode)
+	}
+	return fmt.Errorf("update failed: status=%d", resp.StatusCode)
+}
+
 // removeWhitelistFromPod removes whitelist domains from a single Pi-hole pod
-func (r *WhitelistReconciler) removeWhitelistFromPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+func (r *WhitelistReconciler) removeWhitelistFromPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, domains []string, log logr.Logger) error {
 	defer lockPodLists(cacheKey)()
 
-	err := r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	err := r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, domains, log)
 	if err != nil && isAuthError(err) {
 		sharedSIDManager.Invalidate(cacheKey)
-		return r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+		return r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, domains, log)
 	}
 	return err
 }
 
-func (r *WhitelistReconciler) removeWhitelistFromPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+func (r *WhitelistReconciler) removeWhitelistFromPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, domains []string, log logr.Logger) error {
 	sid, err := r.getSID(ctx, httpClient, baseURL, password, cacheKey, log)
 	if err != nil {
 		return fmt.Errorf("failed to get SID: %w", err)
 	}
 
-	// Delete each domain
-	for _, domain := range whitelist.Spec.Domains {
+	return r.deleteWhitelistDomains(ctx, httpClient, baseURL, sid, domains, log)
+}
+
+// deleteWhitelistDomains deletes domains from Pi-hole's allow list
+func (r *WhitelistReconciler) deleteWhitelistDomains(ctx context.Context, httpClient *http.Client, baseURL, sid string, domains []string, log logr.Logger) error {
+	for _, domain := range domains {
 		deleteURL := fmt.Sprintf("%s/api/domains/allow/exact/%s", baseURL, urlEncode(domain))
 		req, err := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
 		if err != nil {
@@ -547,6 +617,21 @@ func (r *WhitelistReconciler) removeWhitelistFromPodImpl(ctx context.Context, ht
 	}
 
 	return nil
+}
+
+// claimedDomains returns the domains that other Whitelists want on the given Pihole.
+func (r *WhitelistReconciler) claimedDomains(ctx context.Context, whitelist *cachev1alpha1.Whitelist, pihole *cachev1alpha1.Pihole) ([]string, error) {
+	whitelists := &cachev1alpha1.WhitelistList{}
+	if err := r.List(ctx, whitelists, client.InNamespace(pihole.Namespace)); err != nil {
+		return nil, err
+	}
+	var claimed []string
+	for _, other := range whitelists.Items {
+		if other.UID != whitelist.UID && other.DeletionTimestamp.IsZero() {
+			claimed = append(claimed, other.Spec.Domains...)
+		}
+	}
+	return claimed, nil
 }
 
 // SetupWithManager sets up the controller

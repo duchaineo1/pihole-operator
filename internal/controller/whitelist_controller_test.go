@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +31,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -48,7 +51,9 @@ type mockWhitelistAPI struct {
 	deletedDomains  []string
 	failAuth        bool
 	failAdd         bool
-	expireSession   bool // reject the next request with 401, as after a Pi-hole restart
+	failDelete      bool
+	addError        string // reported in the body of a 201 response
+	expireSession   bool   // reject the next request with 401, as after a Pi-hole restart
 }
 
 func (m *mockWhitelistAPI) handler() http.HandlerFunc {
@@ -87,7 +92,15 @@ func (m *mockWhitelistAPI) handler() http.HandlerFunc {
 			}
 			var req WhitelistDomainRequest
 			json.NewDecoder(r.Body).Decode(&req)
+			if m.addError != "" {
+				w.WriteHeader(http.StatusCreated)
+				json.NewEncoder(w).Encode(WhitelistDomainsWrapper{Processed: &WhitelistProcessed{
+					Errors: []WhitelistProcessedError{{Item: req.Domain, Error: m.addError}},
+				}})
+				return
+			}
 			m.addedDomains = append(m.addedDomains, req.Domain)
+			m.existingDomains = append(m.existingDomains, WhitelistDomainResponse{Domain: req.Domain, Enabled: req.Enabled})
 
 			resp := WhitelistDomainsWrapper{
 				Processed: &WhitelistProcessed{
@@ -97,9 +110,25 @@ func (m *mockWhitelistAPI) handler() http.HandlerFunc {
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(resp)
 
+		case strings.HasPrefix(r.URL.Path, "/api/domains/allow/exact/") && r.Method == "PUT":
+			domain := strings.TrimPrefix(r.URL.Path, "/api/domains/allow/exact/")
+			var req WhitelistDomainRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			for i := range m.existingDomains {
+				if m.existingDomains[i].Domain == domain {
+					m.existingDomains[i].Enabled = req.Enabled
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+
 		case strings.HasPrefix(r.URL.Path, "/api/domains/allow/exact/") && r.Method == "DELETE":
+			if m.failDelete {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			domain, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/domains/allow/exact/"))
 			m.deletedDomains = append(m.deletedDomains, domain)
+			m.existingDomains = slices.DeleteFunc(m.existingDomains, func(d WhitelistDomainResponse) bool { return d.Domain == domain })
 			w.WriteHeader(http.StatusNoContent)
 
 		default:
@@ -321,6 +350,103 @@ var _ = Describe("Whitelist Controller", func() {
 			Expect(wl.Status.Conditions[0].Type).To(Equal(typeAvailableWhitelist))
 			Expect(wl.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
 			Expect(wl.Status.Conditions[0].Reason).To(Equal("ApplyFailed"))
+		})
+	})
+
+	Context("Spec edits", func() {
+		BeforeEach(func() { setupPihole() })
+		AfterEach(func() { cleanupPihole() })
+
+		domains := func() []string {
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			var names []string
+			for _, d := range mock.existingDomains {
+				names = append(names, d.Domain)
+			}
+			return names
+		}
+		setDomains := func(nn types.NamespacedName, domains ...string) {
+			wl := &cachev1alpha1.Whitelist{}
+			Expect(k8sClient.Get(ctx, nn, wl)).To(Succeed())
+			wl.Spec.Domains = domains
+			Expect(k8sClient.Update(ctx, wl)).To(Succeed())
+		}
+
+		It("should remove a dropped domain, retrying until it is gone", func() {
+			mock.existingDomains = []WhitelistDomainResponse{{Domain: "byhand.example", Enabled: true}}
+			nn := createWhitelist("wl-drop", cachev1alpha1.WhitelistSpec{Domains: []string{"keep.example", "drop.example"}, Enabled: true})
+			defer deleteWhitelist(nn)
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+
+			setDomains(nn, "keep.example")
+			mock.failDelete = true
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+			Expect(domains()).To(ContainElement("drop.example"))
+
+			mock.failDelete = false
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(domains()).To(ConsistOf("byhand.example", "keep.example"))
+
+			wl := &cachev1alpha1.Whitelist{}
+			Expect(k8sClient.Get(ctx, nn, wl)).To(Succeed())
+			Expect(wl.Status.SyncedDomains).To(ConsistOf("keep.example"))
+		})
+
+		It("should retry when Pi-hole reports an error in a successful response", func() {
+			nn := createWhitelist("wl-processed-error", cachev1alpha1.WhitelistSpec{Domains: []string{"a.example"}, Enabled: true})
+			defer deleteWhitelist(nn)
+			mock.addError = "attempt to write a readonly database"
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+
+			mock.addError = "UNIQUE constraint failed: domainlist.domain, domainlist.type"
+			result, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+		})
+
+		It("should keep a dropped domain that another Whitelist lists", func() {
+			spec := cachev1alpha1.WhitelistSpec{Domains: []string{"one.example", "shared.example"}, Enabled: true}
+			nn := createWhitelist("wl-shared-a", spec)
+			defer deleteWhitelist(nn)
+			other := createWhitelist("wl-shared-b", cachev1alpha1.WhitelistSpec{Domains: []string{"shared.example"}, Enabled: true})
+			defer deleteWhitelist(other)
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+
+			setDomains(nn, "one.example")
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(domains()).To(ConsistOf("one.example", "shared.example"))
+		})
+
+		It("should apply enabled: false on creation and when it changes", func() {
+			nn := types.NamespacedName{Name: "wl-disabled", Namespace: piholeNS}
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "pihole-operator.org/v1alpha1", "kind": "Whitelist",
+				"metadata": map[string]any{"name": nn.Name, "namespace": nn.Namespace},
+				"spec":     map[string]any{"domains": []any{"off.example"}, "enabled": false},
+			}}
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+			defer deleteWhitelist(nn)
+			for _, enabled := range []bool{false, true, false} {
+				patch := fmt.Appendf(nil, `{"spec":{"enabled":%t}}`, enabled)
+				Expect(k8sClient.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch))).To(Succeed())
+				_, err := doReconcile(nn)
+				Expect(err).NotTo(HaveOccurred())
+				wl := &cachev1alpha1.Whitelist{}
+				Expect(k8sClient.Get(ctx, nn, wl)).To(Succeed())
+				Expect(wl.Spec.Enabled).To(Equal(enabled))
+				mock.mu.Lock()
+				Expect(mock.existingDomains).To(HaveExactElements(HaveField("Enabled", enabled)))
+				mock.mu.Unlock()
+			}
 		})
 	})
 

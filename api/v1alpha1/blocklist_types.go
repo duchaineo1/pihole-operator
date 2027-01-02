@@ -72,6 +72,11 @@ type BlocklistStatus struct {
 	// SourcesStatus contains the status of each source URL
 	// +optional
 	SourcesStatus []SourceStatus `json:"sourcesStatus,omitempty"`
+
+	// SyncedSources are the sources that this resource may have written to Pi-hole.
+	// Those no longer in spec.sources are removed from Pi-hole on the next sync.
+	// +optional
+	SyncedSources []string `json:"syncedSources,omitempty"`
 }
 
 // SourceStatus represents the status of a single blocklist source

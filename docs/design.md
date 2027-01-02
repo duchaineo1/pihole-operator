@@ -82,7 +82,7 @@ Pi-hole has no built-in clustering, so the operator acts as the source of truth.
 3. Compares what exists in Pi-hole with what the resource asks for, then adds or removes only the difference.
 4. Reports the result in the resource's status conditions and resyncs periodically to correct drift.
 
-A finalizer on each resource makes sure the entries it created are removed from Pi-hole when the resource is deleted.
+A finalizer on each resource makes sure the entries it created are removed from Pi-hole when the resource is deleted. `Blocklist` and `Whitelist` also record the entries they wrote in their status, so that one dropped from the spec can be removed without touching entries added by other means.
 
 ## API sessions
 

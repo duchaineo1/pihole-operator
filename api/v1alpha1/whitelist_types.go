@@ -55,6 +55,11 @@ type WhitelistStatus struct {
 	// DomainsCount is the total number of whitelisted domains
 	// +optional
 	DomainsCount int32 `json:"domainsCount,omitempty"`
+
+	// SyncedDomains are the domains that this resource may have written to Pi-hole.
+	// Those no longer in spec.domains are removed from Pi-hole on the next sync.
+	// +optional
+	SyncedDomains []string `json:"syncedDomains,omitempty"`
 }
 
 // +kubebuilder:object:root=true

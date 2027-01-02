@@ -1,8 +1,11 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +37,24 @@ func checkRemoved(resp *http.Response) error {
 		return newAuthError(resp.StatusCode)
 	}
 	return fmt.Errorf("delete failed: status=%d", resp.StatusCode)
+}
+
+// checkProcessed returns the error that Pi-hole reports in the body of a
+// successful response to adding or updating a list or domain. This happens for
+// example while gravity swaps the database. An entry that already exists is fine.
+func checkProcessed(body []byte) error {
+	var resp struct {
+		Processed *WhitelistProcessed `json:"processed"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Processed == nil {
+		return nil // nothing reported
+	}
+	for _, e := range resp.Processed.Errors {
+		if !strings.Contains(e.Error, "UNIQUE constraint") {
+			return fmt.Errorf("pi-hole rejected %s: %s", e.Item, e.Error)
+		}
+	}
+	return nil
 }
 
 // syncOutcome returns the Available condition and requeue delay for a sync that
@@ -79,4 +100,26 @@ func lockPodLists(cacheKey string) func() {
 	mu := lock.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+// mergeEntries returns synced followed by the desired entries it lacks.
+func mergeEntries(synced, desired []string) []string {
+	merged := slices.Clone(synced)
+	for _, entry := range desired {
+		if !slices.Contains(merged, entry) {
+			merged = append(merged, entry)
+		}
+	}
+	return merged
+}
+
+// withoutEntries returns the entries that are in none of the excluded lists.
+func withoutEntries(entries []string, excluded ...[]string) []string {
+	var left []string
+	for _, entry := range entries {
+		if !slices.ContainsFunc(excluded, func(list []string) bool { return slices.Contains(list, entry) }) {
+			left = append(left, entry)
+		}
+	}
+	return left
 }
