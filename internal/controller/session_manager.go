@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
+	v1alpha1 "github.com/duchaineo1/pihole-operator/api/v1alpha1"
 	"github.com/go-logr/logr"
 )
 
@@ -95,27 +97,44 @@ func authBackoff(failures int) time.Duration {
 	return backoff
 }
 
-// httpClientCache caches HTTP clients to avoid creating new connection pools on every reconcile.
+// httpClientCache caches one HTTP client per Pihole to avoid creating new
+// connection pools on every reconcile.
 type httpClientCache struct {
 	mu      sync.Mutex
-	clients map[string]*http.Client
+	clients map[string]cachedHTTPClient
+}
+
+type cachedHTTPClient struct {
+	client *http.Client
+	// fingerprint identifies the TLS settings the client was built with.
+	fingerprint string
 }
 
 func newHTTPClientCache() *httpClientCache {
-	return &httpClientCache{clients: make(map[string]*http.Client)}
+	return &httpClientCache{clients: make(map[string]cachedHTTPClient)}
 }
 
 var sharedHTTPClientCache = newHTTPClientCache()
 
-func (c *httpClientCache) Get(key string, builder func() *http.Client) *http.Client {
+// Get returns the client for a Pihole, rebuilding it when spec.tls or the CA
+// certificate has changed since it was cached.
+func (c *httpClientCache) Get(pihole *v1alpha1.Pihole, caData []byte) *http.Client {
+	key := fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)
+	verify := pihole.Spec.TLS != nil && pihole.Spec.TLS.Enabled
+	fingerprint := fmt.Sprintf("%t/%x", verify, sha256.Sum256(caData))
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if client, ok := c.clients[key]; ok {
-		return client
+	cached, ok := c.clients[key]
+	if ok && cached.fingerprint == fingerprint {
+		return cached.client
+	}
+	if ok {
+		cached.client.CloseIdleConnections()
 	}
 
-	client := builder()
-	c.clients[key] = client
+	client := buildHTTPClient(buildTLSConfig(pihole.Spec.TLS, caData))
+	c.clients[key] = cachedHTTPClient{client: client, fingerprint: fingerprint}
 	return client
 }

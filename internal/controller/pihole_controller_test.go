@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -413,14 +414,10 @@ var _ = Describe("Pihole Controller", func() {
 		AfterEach(func() { deletePihole(nn) })
 
 		It("should use custom image in the StatefulSet", func() {
-			// First reconcile creates StatefulSet with default image
+			// A single reconcile must be enough: starting on the default image first
+			// would run the wrong Pi-hole version against a fresh volume.
 			_, err := doReconcile(nn)
 			Expect(err).NotTo(HaveOccurred())
-
-			// Second reconcile detects image mismatch and updates
-			result, err := doReconcile(nn)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.Requeue).To(BeTrue())
 
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
@@ -1450,6 +1447,13 @@ var _ = Describe("Pihole Controller", func() {
 			if err := k8sClient.Get(ctx, types.NamespacedName{Name: "pihole-tls", Namespace: "default"}, tlsSecret); err == nil {
 				_ = k8sClient.Delete(ctx, tlsSecret)
 			}
+			// envtest runs no garbage collector, so owned objects outlive the Pihole.
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+			}))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name + "-server-tls-pem", Namespace: nn.Namespace},
+			}))).To(Succeed())
 		})
 
 		It("should mount the TLS secret as a volume and set FTLCONF env vars", func() {
@@ -1469,7 +1473,7 @@ var _ = Describe("Pihole Controller", func() {
 			}
 			Expect(serverTLSVol).NotTo(BeNil(), "server-tls volume should exist")
 			Expect(serverTLSVol.VolumeSource.Secret).NotTo(BeNil())
-			Expect(serverTLSVol.VolumeSource.Secret.SecretName).To(Equal("pihole-tls"))
+			Expect(serverTLSVol.VolumeSource.Secret.SecretName).To(Equal("test-servertls-server-tls-pem"))
 
 			// Check volumeMount exists
 			var serverTLSMount *corev1.VolumeMount
@@ -1493,8 +1497,89 @@ var _ = Describe("Pihole Controller", func() {
 					keyPath = e.Value
 				}
 			}
-			Expect(certPath).To(Equal("/etc/pihole/tls/tls.crt"))
-			Expect(keyPath).To(Equal("/etc/pihole/tls/tls.key"))
+			Expect(certPath).To(Equal("/etc/pihole/tls/tls.pem"))
+			Expect(keyPath).To(BeEmpty(), "FTL has no webserver.tls.key setting")
+
+			combined := &corev1.Secret{}
+			combinedNN := types.NamespacedName{Name: "test-servertls-server-tls-pem", Namespace: "default"}
+			Expect(k8sClient.Get(ctx, combinedNN, combined)).To(Succeed())
+			Expect(string(combined.Data["tls.pem"])).To(Equal("fake-cert\nfake-key\n"))
+		})
+
+		It("should roll the pods when the certificate is renewed", func() {
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			before := sts.Spec.Template.Annotations[serverTLSHashAnnotation]
+			Expect(before).NotTo(BeEmpty())
+
+			source := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "pihole-tls", Namespace: "default"}, source)).To(Succeed())
+			source.Data["tls.crt"] = []byte("renewed-cert")
+			Expect(k8sClient.Update(ctx, source)).To(Succeed())
+
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Template.Annotations[serverTLSHashAnnotation]).NotTo(Equal(before))
+
+			generation := sts.Generation
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Generation).To(Equal(generation), "an unchanged certificate must not roll the pods")
+		})
+
+		It("should repair a StatefulSet created by an earlier operator version", func() {
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			for i := range sts.Spec.Template.Spec.Volumes {
+				if sts.Spec.Template.Spec.Volumes[i].Name == "server-tls" {
+					sts.Spec.Template.Spec.Volumes[i].Secret.SecretName = "pihole-tls"
+				}
+			}
+			container := &sts.Spec.Template.Spec.Containers[0]
+			container.Env = append(container.Env,
+				corev1.EnvVar{Name: "FTLCONF_webserver_tls_key", Value: "/etc/pihole/tls/tls.key"})
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+				Expect(e.Name).NotTo(Equal("FTLCONF_webserver_tls_key"))
+			}
+			for _, v := range sts.Spec.Template.Spec.Volumes {
+				if v.Name == "server-tls" {
+					Expect(v.Secret.SecretName).To(Equal("test-servertls-server-tls-pem"))
+				}
+			}
+		})
+
+		It("should report a missing key in status", func() {
+			source := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "pihole-tls", Namespace: "default"}, source)).To(Succeed())
+			source.Data["tls.key"] = nil
+			Expect(k8sClient.Update(ctx, source)).To(Succeed())
+
+			_, err := doReconcile(nn)
+			Expect(err).To(MatchError(ContainSubstring(`key "tls.key" is missing`)))
+			pihole := &cachev1alpha1.Pihole{}
+			Expect(k8sClient.Get(ctx, nn, pihole)).To(Succeed())
+			cond := meta.FindStatusCondition(pihole.Status.Conditions, "Available")
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("ServerTLSNotReady"))
+		})
+
+		It("should map the source secret to the Pihole using it", func() {
+			r := &PiholeReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			source := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pihole-tls", Namespace: "default"}}
+			Expect(r.serverTLSSecretToPiholes(ctx, source)).To(ConsistOf(reconcile.Request{NamespacedName: nn}))
+			source.Name = "unrelated"
+			Expect(r.serverTLSSecretToPiholes(ctx, source)).To(BeEmpty())
 		})
 	})
 
@@ -1531,7 +1616,7 @@ var _ = Describe("Pihole Controller", func() {
 			}
 		})
 
-		It("should use custom certKey and keyKey in FTLCONF env vars", func() {
+		It("should build the combined PEM from custom certKey and keyKey", func() {
 			_, err := doReconcile(nn)
 			Expect(err).NotTo(HaveOccurred())
 
@@ -1547,8 +1632,13 @@ var _ = Describe("Pihole Controller", func() {
 					keyPath = e.Value
 				}
 			}
-			Expect(certPath).To(Equal("/etc/pihole/tls/cert.pem"))
-			Expect(keyPath).To(Equal("/etc/pihole/tls/key.pem"))
+			Expect(certPath).To(Equal("/etc/pihole/tls/tls.pem"))
+			Expect(keyPath).To(BeEmpty())
+
+			combined := &corev1.Secret{}
+			combinedNN := types.NamespacedName{Name: "test-servertls-custom-server-tls-pem", Namespace: "default"}
+			Expect(k8sClient.Get(ctx, combinedNN, combined)).To(Succeed())
+			Expect(string(combined.Data["tls.pem"])).To(Equal("fake-cert\nfake-key\n"))
 		})
 	})
 

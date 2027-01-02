@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	v1alpha1 "github.com/duchaineo1/pihole-operator/api/v1alpha1"
 )
 
 // --- generateRandomPassword tests ---
@@ -607,5 +609,25 @@ func TestDNSAPI_AuthErrors(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestHTTPClientCacheRebuildsOnTLSChange(t *testing.T) {
+	cache := newHTTPClientCache()
+	pihole := &v1alpha1.Pihole{}
+	pihole.Namespace, pihole.Name = "default", "pihole"
+	pihole.Spec.TLS = &v1alpha1.PiholeAPITLSConfig{Enabled: true}
+
+	first := cache.Get(pihole, []byte("old-ca"))
+	if cache.Get(pihole, []byte("old-ca")) != first {
+		t.Error("expected the client to be reused while the TLS settings are unchanged")
+	}
+	rotated := cache.Get(pihole, []byte("new-ca"))
+	if rotated == first {
+		t.Error("expected a new client after the CA changed")
+	}
+	pihole.Spec.TLS.Enabled = false
+	if cache.Get(pihole, []byte("new-ca")) == rotated {
+		t.Error("expected a new client after verification was turned off")
 	}
 }
