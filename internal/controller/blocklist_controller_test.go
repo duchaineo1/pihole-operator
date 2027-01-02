@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -45,13 +47,14 @@ type mockPiholeAPI struct {
 	mu            sync.Mutex
 	authCalls     int
 	addCalls      []string // source addresses added
-	updateCalls   []int    // list IDs updated
-	deleteCalls   []int    // list IDs deleted
+	updateCalls   []string // source addresses updated
+	deleteCalls   []string // source addresses deleted
 	gravityCalls  int
 	existingLists []PiholeListResponse
 	failAuth      bool
 	failAdd       bool
 	failGravity   bool
+	failDelete    bool
 }
 
 func (m *mockPiholeAPI) handler() http.HandlerFunc {
@@ -91,17 +94,24 @@ func (m *mockPiholeAPI) handler() http.HandlerFunc {
 				ID: len(m.existingLists) + len(m.addCalls), Address: req.Address, Enabled: req.Enabled,
 			})
 
-		case strings.HasPrefix(r.URL.Path, "/api/lists/") && r.Method == "PUT":
-			var id int
-			fmt.Sscanf(r.URL.Path, "/api/lists/%d", &id)
-			m.updateCalls = append(m.updateCalls, id)
-			w.WriteHeader(http.StatusOK)
-
-		case strings.HasPrefix(r.URL.Path, "/api/lists/") && r.Method == "DELETE":
-			var id int
-			fmt.Sscanf(r.URL.Path, "/api/lists/%d", &id)
-			m.deleteCalls = append(m.deleteCalls, id)
-			w.WriteHeader(http.StatusNoContent)
+		// Like the real API: lists are identified by address and need a type.
+		case strings.HasPrefix(r.URL.Path, "/api/lists/"):
+			address := strings.TrimPrefix(r.URL.Path, "/api/lists/")
+			known := slices.ContainsFunc(m.existingLists, func(l PiholeListResponse) bool { return l.Address == address })
+			switch {
+			case r.URL.Query().Get("type") != "block":
+				w.WriteHeader(http.StatusBadRequest)
+			case m.failDelete && r.Method == "DELETE":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case !known:
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == "PUT":
+				m.updateCalls = append(m.updateCalls, address)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == "DELETE":
+				m.deleteCalls = append(m.deleteCalls, address)
+				w.WriteHeader(http.StatusNoContent)
+			}
 
 		case r.URL.Path == "/api/action/gravity" && r.Method == "POST":
 			m.gravityCalls++
@@ -303,7 +313,7 @@ var _ = Describe("Blocklist Controller", func() {
 
 			mock.mu.Lock()
 			defer mock.mu.Unlock()
-			Expect(mock.updateCalls).To(ContainElement(10))
+			Expect(mock.updateCalls).To(ConsistOf("https://update.com/list.txt"))
 			Expect(mock.gravityCalls).To(Equal(1))
 		})
 
@@ -478,7 +488,7 @@ var _ = Describe("Blocklist Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			mock.mu.Lock()
-			Expect(mock.deleteCalls).To(ContainElement(5))
+			Expect(mock.deleteCalls).To(ConsistOf("https://todelete.com/list.txt"))
 			Expect(mock.gravityCalls).To(BeNumerically(">=", 1))
 			mock.mu.Unlock()
 
@@ -487,6 +497,61 @@ var _ = Describe("Blocklist Controller", func() {
 				err := k8sClient.Get(ctx, nn, &cachev1alpha1.Blocklist{})
 				return err != nil
 			}).Should(BeTrue())
+		})
+	})
+
+	Context("Deletion while Pi-hole cannot be updated", func() {
+		markDeleted := func(nn types.NamespacedName) {
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			bl := &cachev1alpha1.Blocklist{}
+			Expect(k8sClient.Get(ctx, nn, bl)).To(Succeed())
+			controllerutil.AddFinalizer(bl, blocklistFinalizer)
+			Expect(k8sClient.Update(ctx, bl)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, bl)).To(Succeed())
+		}
+		spec := cachev1alpha1.BlocklistSpec{
+			Sources: []string{"https://todelete.com/list.txt"}, Enabled: true, SyncInterval: 60,
+		}
+
+		It("should keep the finalizer and retry until the source is removed", func() {
+			setupPihole()
+			defer cleanupPihole()
+			mock.existingLists = []PiholeListResponse{{ID: 5, Address: "https://todelete.com/list.txt", Enabled: true}}
+			mock.failDelete = true
+			nn := createBlocklist("bl-delete-retry", spec)
+			defer deleteBlocklist(nn)
+			markDeleted(nn)
+
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+			Expect(k8sClient.Get(ctx, nn, &cachev1alpha1.Blocklist{})).To(Succeed())
+
+			mock.mu.Lock()
+			mock.failDelete = false
+			mock.mu.Unlock()
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, nn, &cachev1alpha1.Blocklist{}))).To(BeTrue())
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			Expect(mock.deleteCalls).To(ConsistOf("https://todelete.com/list.txt"))
+		})
+
+		It("should release the finalizer when no Pihole is left", func() {
+			nn := createBlocklist("bl-delete-no-pihole", spec)
+			markDeleted(nn)
+			_, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, nn, &cachev1alpha1.Blocklist{}))).To(BeTrue())
+		})
+
+		It("should give up after removalTimeout", func() {
+			failure := fmt.Errorf("unreachable")
+			Expect(retryRemoval(ptr.To(metav1.Now()), failure)).To(BeTrue())
+			Expect(retryRemoval(ptr.To(metav1.NewTime(time.Now().Add(-removalTimeout))), failure)).To(BeFalse())
+			Expect(retryRemoval(ptr.To(metav1.Now()), nil)).To(BeFalse())
 		})
 	})
 

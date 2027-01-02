@@ -159,22 +159,9 @@ func (r *PiholeDNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				continue
 			}
 
-			replicas := int32(1)
-			if pihole.Spec.Size != nil {
-				replicas = *pihole.Spec.Size
-			}
-
-			for i := int32(0); i < replicas; i++ {
-				baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-				cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-				if override, ok := r.BaseURLOverride[cacheKey]; ok {
-					baseURL = override
-				} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-					baseURL = override
-				}
-
-				if err := r.removeEntryFromPod(ctx, httpClient, baseURL, password, cacheKey, dnsRecord.Spec.RecordType, lastApplied, log); err != nil {
-					log.Error(err, "Failed to remove old DNS entry", "pihole", pihole.Name, "pod", i, "entry", lastApplied)
+			for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+				if err := r.removeEntryFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord.Spec.RecordType, lastApplied, log); err != nil {
+					log.Error(err, "Failed to remove old DNS entry", "pihole", pihole.Name, "pod", target.Ordinal, "entry", lastApplied)
 				}
 			}
 		}
@@ -184,14 +171,7 @@ func (r *PiholeDNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// (independent of per-Pihole password/client errors) so the success count is
 	// compared against the true target count — otherwise a Pihole that failed
 	// before its replicas were counted would make a partial apply look complete.
-	totalTargets := 0
-	for _, pihole := range piholes {
-		replicas := int32(1)
-		if pihole.Spec.Size != nil {
-			replicas = *pihole.Spec.Size
-		}
-		totalTargets += int(replicas)
-	}
+	totalTargets := countTargetPods(piholes)
 
 	// Apply to all Pihole pods
 	successCount := 0
@@ -213,23 +193,10 @@ func (r *PiholeDNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			continue
 		}
 
-		replicas := int32(1)
-		if pihole.Spec.Size != nil {
-			replicas = *pihole.Spec.Size
-		}
-
-		for i := int32(0); i < replicas; i++ {
-			baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-			cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-			if override, ok := r.BaseURLOverride[cacheKey]; ok {
-				baseURL = override
-			} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-				baseURL = override
-			}
-
-			added, err := r.applyDNSRecordToPod(ctx, httpClient, baseURL, password, cacheKey, dnsRecord, log)
+		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+			added, err := r.applyDNSRecordToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord, log)
 			if err != nil {
-				log.Error(err, "Failed to apply DNS record", "pihole", pihole.Name, "pod", i)
+				log.Error(err, "Failed to apply DNS record", "pihole", pihole.Name, "pod", target.Ordinal)
 				lastError = err
 				if conflict == nil {
 					stderrors.As(err, &conflict)
@@ -345,37 +312,32 @@ func (r *PiholeDNSRecordReconciler) reconcileDelete(ctx context.Context, dnsReco
 		entry = lastApplied
 	}
 
+	var removeErr error
 	for _, pihole := range piholes {
 		password, err := r.getPiholePassword(ctx, &pihole)
 		if err != nil {
 			log.Error(err, "Failed to get password for removal", "pihole", pihole.Name)
+			removeErr = err
 			continue
 		}
 
 		httpClient, err := r.httpClientForPihole(ctx, &pihole)
 		if err != nil {
 			log.Error(err, "Failed to build HTTP client for pihole", "pihole", pihole.Name)
+			removeErr = err
 			continue
 		}
 
-		replicas := int32(1)
-		if pihole.Spec.Size != nil {
-			replicas = *pihole.Spec.Size
-		}
-
-		for i := int32(0); i < replicas; i++ {
-			baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-			cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-			if override, ok := r.BaseURLOverride[cacheKey]; ok {
-				baseURL = override
-			} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-				baseURL = override
-			}
-
-			if err := r.removeEntryFromPod(ctx, httpClient, baseURL, password, cacheKey, dnsRecord.Spec.RecordType, entry, log); err != nil {
-				log.Error(err, "Failed to remove DNS record", "pihole", pihole.Name, "pod", i)
+		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+			if err := r.removeEntryFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord.Spec.RecordType, entry, log); err != nil {
+				log.Error(err, "Failed to remove DNS record", "pihole", pihole.Name, "pod", target.Ordinal)
+				removeErr = err
 			}
 		}
+	}
+
+	if retryRemoval(dnsRecord.DeletionTimestamp, removeErr) {
+		return ctrl.Result{RequeueAfter: syncRetryInterval}, nil
 	}
 
 	controllerutil.RemoveFinalizer(dnsRecord, dnsRecordFinalizer)

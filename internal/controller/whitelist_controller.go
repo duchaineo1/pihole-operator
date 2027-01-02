@@ -134,6 +134,44 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
+	// Handle deletion before the early return below: a resource whose Pihole is
+	// gone must still release its finalizer.
+	if !whitelist.ObjectMeta.DeletionTimestamp.IsZero() {
+		if controllerutil.ContainsFinalizer(whitelist, whitelistFinalizer) {
+			var removeErr error
+			for _, pihole := range piholeList.Items {
+				password, err := r.getPiholePassword(ctx, &pihole)
+				if err != nil {
+					log.Error(err, "Failed to get password for removal", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+
+				httpClient, err := r.httpClientForPihole(ctx, &pihole)
+				if err != nil {
+					log.Error(err, "Failed to build HTTP client for pihole", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+
+				for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+					if err := r.removeWhitelistFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
+						log.Error(err, "Failed to remove whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
+						removeErr = err
+					}
+				}
+			}
+			if retryRemoval(whitelist.DeletionTimestamp, removeErr) {
+				return ctrl.Result{RequeueAfter: syncRetryInterval}, nil
+			}
+			controllerutil.RemoveFinalizer(whitelist, whitelistFinalizer)
+			if err := r.Update(ctx, whitelist); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if len(piholeList.Items) == 0 {
 		log.Info("No Pihole instances found", "namespace", whitelist.Namespace)
 		meta.SetStatusCondition(&whitelist.Status.Conditions, metav1.Condition{
@@ -144,49 +182,6 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		})
 		_ = r.Status().Update(ctx, whitelist)
 		return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
-	}
-
-	// Handle deletion
-	if !whitelist.ObjectMeta.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(whitelist, whitelistFinalizer) {
-			for _, pihole := range piholeList.Items {
-				password, err := r.getPiholePassword(ctx, &pihole)
-				if err != nil {
-					log.Error(err, "Failed to get password for removal", "pihole", pihole.Name)
-					continue
-				}
-
-				httpClient, err := r.httpClientForPihole(ctx, &pihole)
-				if err != nil {
-					log.Error(err, "Failed to build HTTP client for pihole", "pihole", pihole.Name)
-					continue
-				}
-
-				replicas := int32(1)
-				if pihole.Spec.Size != nil {
-					replicas = *pihole.Spec.Size
-				}
-
-				for i := int32(0); i < replicas; i++ {
-					baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-					cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-					if override, ok := r.BaseURLOverride[cacheKey]; ok {
-						baseURL = override
-					} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-						baseURL = override
-					}
-
-					if err := r.removeWhitelistFromPod(ctx, httpClient, baseURL, password, cacheKey, whitelist, log); err != nil {
-						log.Error(err, "Failed to remove whitelist", "pihole", pihole.Name, "pod", i)
-					}
-				}
-			}
-			controllerutil.RemoveFinalizer(whitelist, whitelistFinalizer)
-			if err := r.Update(ctx, whitelist); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return ctrl.Result{}, nil
 	}
 
 	// Add finalizer
@@ -226,22 +221,9 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			continue
 		}
 
-		replicas := int32(1)
-		if pihole.Spec.Size != nil {
-			replicas = *pihole.Spec.Size
-		}
-
-		for i := int32(0); i < replicas; i++ {
-			baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-			cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-			if override, ok := r.BaseURLOverride[cacheKey]; ok {
-				baseURL = override
-			} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-				baseURL = override
-			}
-
-			if err := r.applyWhitelistToPod(ctx, httpClient, baseURL, password, cacheKey, whitelist, log); err != nil {
-				log.Error(err, "Failed to apply whitelist", "pihole", pihole.Name, "pod", i)
+		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+			if err := r.applyWhitelistToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
+				log.Error(err, "Failed to apply whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
 				lastError = err
 			} else {
 				successCount++
@@ -348,6 +330,8 @@ func (r *WhitelistReconciler) getPiholePassword(ctx context.Context, pihole *cac
 }
 
 func (r *WhitelistReconciler) applyWhitelistToPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+	defer lockPodLists(cacheKey)()
+
 	err := r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
 	if err != nil && isAuthError(err) {
 		log.Info("Auth error detected in applyWhitelistToPod, invalidating SID and retrying")
@@ -510,6 +494,17 @@ func (r *WhitelistReconciler) addWhitelistDomain(ctx context.Context, httpClient
 
 // removeWhitelistFromPod removes whitelist domains from a single Pi-hole pod
 func (r *WhitelistReconciler) removeWhitelistFromPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+	defer lockPodLists(cacheKey)()
+
+	err := r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	if err != nil && isAuthError(err) {
+		sharedSIDManager.Invalidate(cacheKey)
+		return r.removeWhitelistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	}
+	return err
+}
+
+func (r *WhitelistReconciler) removeWhitelistFromPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
 	sid, err := r.getSID(ctx, httpClient, baseURL, password, cacheKey, log)
 	if err != nil {
 		return fmt.Errorf("failed to get SID: %w", err)
@@ -518,16 +513,21 @@ func (r *WhitelistReconciler) removeWhitelistFromPod(ctx context.Context, httpCl
 	// Delete each domain
 	for _, domain := range whitelist.Spec.Domains {
 		deleteURL := fmt.Sprintf("%s/api/domains/allow/exact/%s", baseURL, urlEncode(domain))
-		req, _ := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
+		req, err := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
+		if err != nil {
+			return err
+		}
 		req.Header.Set("X-FTL-SID", sid)
 		req.Header.Set("Accept", "application/json")
 
 		resp, err := doValidatedHTTPRequest(httpClient, req, true)
 		if err != nil {
-			log.Error(err, "Failed to delete whitelist domain", "domain", domain)
-			continue
+			return fmt.Errorf("failed to delete domain %s: %w", domain, err)
 		}
 		resp.Body.Close()
+		if err := checkRemoved(resp); err != nil {
+			return fmt.Errorf("failed to delete domain %s: %w", domain, err)
+		}
 
 		log.Info("Deleted whitelist domain", "domain", domain, "status", resp.StatusCode)
 	}

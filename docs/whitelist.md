@@ -26,3 +26,6 @@ spec:
 If a sync does not reach every Pi-hole pod, for example because one is restarting, it is
 retried after 30 seconds. Until then the `Available` condition is `False` with reason
 `PartiallyApplied` or `ApplyFailed`.
+
+Deleting a `Whitelist` removes its domains from Pi-hole. If a pod cannot be reached, the
+removal is retried for up to 5 minutes before the resource is released.

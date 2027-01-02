@@ -129,6 +129,44 @@ func (r *BlocklistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
+	// Handle deletion before the early return below: a resource whose Pihole is
+	// gone must still release its finalizer.
+	if !blocklist.ObjectMeta.DeletionTimestamp.IsZero() {
+		if controllerutil.ContainsFinalizer(blocklist, blocklistFinalizer) {
+			var removeErr error
+			for _, pihole := range piholes {
+				password, err := r.getPiholePassword(ctx, &pihole)
+				if err != nil {
+					log.Error(err, "Failed to get password for removal", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+
+				httpClient, err := r.httpClientForPihole(ctx, &pihole)
+				if err != nil {
+					log.Error(err, "Failed to build HTTP client for pihole", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+
+				for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+					if err := r.removeBlocklistFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, blocklist, log); err != nil {
+						log.Error(err, "Failed to remove blocklist", "pihole", pihole.Name, "pod", target.Ordinal)
+						removeErr = err
+					}
+				}
+			}
+			if retryRemoval(blocklist.DeletionTimestamp, removeErr) {
+				return ctrl.Result{RequeueAfter: syncRetryInterval}, nil
+			}
+			controllerutil.RemoveFinalizer(blocklist, blocklistFinalizer)
+			if err := r.Update(ctx, blocklist); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if len(piholes) == 0 {
 		log.Info("No Pihole instances found", "namespace", blocklist.Namespace)
 		meta.SetStatusCondition(&blocklist.Status.Conditions, metav1.Condition{
@@ -139,49 +177,6 @@ func (r *BlocklistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		})
 		_ = r.Status().Update(ctx, blocklist)
 		return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
-	}
-
-	// Handle deletion
-	if !blocklist.ObjectMeta.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(blocklist, blocklistFinalizer) {
-			for _, pihole := range piholes {
-				password, err := r.getPiholePassword(ctx, &pihole)
-				if err != nil {
-					log.Error(err, "Failed to get password for removal", "pihole", pihole.Name)
-					continue
-				}
-
-				httpClient, err := r.httpClientForPihole(ctx, &pihole)
-				if err != nil {
-					log.Error(err, "Failed to build HTTP client for pihole", "pihole", pihole.Name)
-					continue
-				}
-
-				replicas := int32(1)
-				if pihole.Spec.Size != nil {
-					replicas = *pihole.Spec.Size
-				}
-
-				for i := int32(0); i < replicas; i++ {
-					baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-					cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-					if override, ok := r.BaseURLOverride[cacheKey]; ok {
-						baseURL = override
-					} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-						baseURL = override
-					}
-
-					if err := r.removeBlocklistFromPod(ctx, httpClient, baseURL, password, cacheKey, blocklist, log); err != nil {
-						log.Error(err, "Failed to remove blocklist", "pihole", pihole.Name, "pod", i)
-					}
-				}
-			}
-			controllerutil.RemoveFinalizer(blocklist, blocklistFinalizer)
-			if err := r.Update(ctx, blocklist); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return ctrl.Result{}, nil
 	}
 
 	// Add finalizer
@@ -221,22 +216,9 @@ func (r *BlocklistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			continue
 		}
 
-		replicas := int32(1)
-		if pihole.Spec.Size != nil {
-			replicas = *pihole.Spec.Size
-		}
-
-		for i := int32(0); i < replicas; i++ {
-			baseURL := PodBaseURL(pihole.Name, pihole.Namespace, i)
-			cacheKey := PodCacheKey(pihole.Namespace, pihole.Name, i)
-			if override, ok := r.BaseURLOverride[cacheKey]; ok {
-				baseURL = override
-			} else if override, ok := r.BaseURLOverride[fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)]; ok {
-				baseURL = override
-			}
-
-			if err := r.applyBlocklistToPod(ctx, httpClient, baseURL, password, cacheKey, blocklist, log); err != nil {
-				log.Error(err, "Failed to apply blocklist", "pihole", pihole.Name, "pod", i)
+		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+			if err := r.applyBlocklistToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, blocklist, log); err != nil {
+				log.Error(err, "Failed to apply blocklist", "pihole", pihole.Name, "pod", target.Ordinal)
 				lastError = err
 			} else {
 				successCount++
@@ -348,6 +330,8 @@ func (r *BlocklistReconciler) getPiholePassword(ctx context.Context, pihole *cac
 }
 
 func (r *BlocklistReconciler) applyBlocklistToPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, blocklist *cachev1alpha1.Blocklist, log logr.Logger) error {
+	defer lockPodLists(cacheKey)()
+
 	err := r.applyBlocklistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, blocklist, log)
 	if err != nil && isAuthError(err) {
 		log.Info("Auth error detected in applyBlocklistToPod, invalidating SID and retrying")
@@ -389,7 +373,7 @@ func (r *BlocklistReconciler) applyBlocklistToPodImpl(ctx context.Context, httpC
 				// Check if we need to update enabled status
 				if existing.Enabled != blocklist.Spec.Enabled {
 					log.Info("Updating blocklist enabled status", "source", source, "enabled", blocklist.Spec.Enabled)
-					if err := r.updateBlocklistSource(ctx, httpClient, baseURL, sid, existing.ID, source, blocklist, log); err != nil {
+					if err := r.updateBlocklistSource(ctx, httpClient, baseURL, sid, source, blocklist, log); err != nil {
 						return fmt.Errorf("failed to update source %s: %w", source, err)
 					}
 					modified = true
@@ -520,9 +504,15 @@ func (r *BlocklistReconciler) addBlocklistSource(ctx context.Context, httpClient
 	return nil
 }
 
+// blocklistURL returns the API URL of a single blocklist. Pi-hole identifies lists
+// by address and type; the numeric ID in its responses is not accepted.
+func blocklistURL(baseURL, source string) string {
+	return fmt.Sprintf("%s/api/lists/%s?type=block", baseURL, urlEncode(source))
+}
+
 // updateBlocklistSource updates an existing blocklist source
-func (r *BlocklistReconciler) updateBlocklistSource(ctx context.Context, httpClient *http.Client, baseURL, sid string, listID int, source string, blocklist *cachev1alpha1.Blocklist, log logr.Logger) error {
-	url := fmt.Sprintf("%s/api/lists/%d", baseURL, listID)
+func (r *BlocklistReconciler) updateBlocklistSource(ctx context.Context, httpClient *http.Client, baseURL, sid, source string, blocklist *cachev1alpha1.Blocklist, log logr.Logger) error {
+	url := blocklistURL(baseURL, source)
 
 	listReq := PiholeListRequest{
 		Address: source,
@@ -561,7 +551,7 @@ func (r *BlocklistReconciler) updateBlocklistSource(ctx context.Context, httpCli
 		return fmt.Errorf("update failed: status=%d, body=%s", resp.StatusCode, string(body))
 	}
 
-	log.Info("Successfully updated source", "source", source, "id", listID)
+	log.Info("Successfully updated source", "source", source)
 	return nil
 }
 
@@ -579,7 +569,9 @@ func (r *BlocklistReconciler) reloadGravity(ctx context.Context, httpClient *htt
 
 	log.Info("Triggering gravity reload")
 
-	resp, err := doValidatedHTTPRequest(httpClient, req, true)
+	gravityClient := *httpClient // shares the connection pool
+	gravityClient.Timeout = gravityTimeout
+	resp, err := doValidatedHTTPRequest(&gravityClient, req, true)
 	if err != nil {
 		return fmt.Errorf("gravity request failed: %w", err)
 	}
@@ -601,6 +593,17 @@ func (r *BlocklistReconciler) reloadGravity(ctx context.Context, httpClient *htt
 
 // removeBlocklistFromPod removes blocklist sources from a single Pi-hole pod
 func (r *BlocklistReconciler) removeBlocklistFromPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, blocklist *cachev1alpha1.Blocklist, log logr.Logger) error {
+	defer lockPodLists(cacheKey)()
+
+	err := r.removeBlocklistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, blocklist, log)
+	if err != nil && isAuthError(err) {
+		sharedSIDManager.Invalidate(cacheKey)
+		return r.removeBlocklistFromPodImpl(ctx, httpClient, baseURL, password, cacheKey, blocklist, log)
+	}
+	return err
+}
+
+func (r *BlocklistReconciler) removeBlocklistFromPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, blocklist *cachev1alpha1.Blocklist, log logr.Logger) error {
 	sid, err := r.getSID(ctx, httpClient, baseURL, password, cacheKey, log)
 	if err != nil {
 		return fmt.Errorf("failed to get SID: %w", err)
@@ -612,39 +615,33 @@ func (r *BlocklistReconciler) removeBlocklistFromPod(ctx context.Context, httpCl
 		return fmt.Errorf("failed to get lists: %w", err)
 	}
 
-	// Track if we deleted anything
-	deleted := false
-
 	// Delete matching sources
 	for _, source := range blocklist.Spec.Sources {
 		for _, existing := range existingLists {
-			if existing.Address == source {
-				deleteURL := fmt.Sprintf("%s/api/lists/%d", baseURL, existing.ID)
-				req, _ := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
-				req.Header.Set("X-FTL-SID", sid)
-
-				resp, err := doValidatedHTTPRequest(httpClient, req, true)
-				if err != nil {
-					log.Error(err, "Failed to delete", "source", source)
-					continue
-				}
-				resp.Body.Close()
-
-				log.Info("Deleted blocklist source", "source", source, "id", existing.ID)
-				deleted = true
+			if existing.Address != source {
+				continue
 			}
+			req, err := http.NewRequestWithContext(ctx, "DELETE", blocklistURL(baseURL, source), nil)
+			if err != nil {
+				return err
+			}
+			req.Header.Set("X-FTL-SID", sid)
+
+			resp, err := doValidatedHTTPRequest(httpClient, req, true)
+			if err != nil {
+				return fmt.Errorf("failed to delete source %s: %w", source, err)
+			}
+			resp.Body.Close()
+			if err := checkRemoved(resp); err != nil {
+				return fmt.Errorf("failed to delete source %s: %w", source, err)
+			}
+			log.Info("Deleted blocklist source", "source", source, "id", existing.ID)
 		}
 	}
 
-	// Reload gravity if we deleted anything
-	if deleted {
-		if err := r.reloadGravity(ctx, httpClient, baseURL, sid, log); err != nil {
-			log.Error(err, "Failed to reload gravity after deletion")
-			// Don't fail the deletion if gravity reload fails
-		}
-	}
-
-	return nil
+	// Domains stay blocked until gravity runs. Run it even if no source was left
+	// to delete: an earlier attempt may have failed after deleting them.
+	return r.reloadGravity(ctx, httpClient, baseURL, sid, log)
 }
 
 // SetupWithManager sets up the controller
