@@ -75,7 +75,7 @@ func clusterWriterOrdinal(ctx context.Context, c client.Client, pihole *cachev1a
 	if !ok {
 		return 0, fmt.Errorf("web Service %q does not select a pod of this Pihole: %q", service.Name, podName)
 	}
-	return int32(ordinal), nil //nolint:gosec // a StatefulSet ordinal always fits in an int32
+	return ordinal, nil
 }
 
 func newPodTarget(pihole *cachev1alpha1.Pihole, ordinal int32, overrides map[string]string) podTarget {

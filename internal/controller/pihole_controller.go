@@ -647,7 +647,7 @@ func (r *PiholeReconciler) activeWebPod(ctx context.Context, pihole *piholev1alp
 		return "", err
 	}
 
-	best, bestOrdinal := "", -1
+	best, bestOrdinal := "", int32(-1)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		ordinal, ok := podOrdinal(pihole.Name, pod.Name)
@@ -672,16 +672,16 @@ func (r *PiholeReconciler) activeWebPod(ctx context.Context, pihole *piholev1alp
 }
 
 // podOrdinal parses the StatefulSet ordinal from a pod name of the form {name}-{ordinal}.
-func podOrdinal(stsName, podName string) (int, bool) {
+func podOrdinal(stsName, podName string) (int32, bool) {
 	suffix, found := strings.CutPrefix(podName, stsName+"-")
 	if !found {
 		return 0, false
 	}
-	ordinal, err := strconv.Atoi(suffix)
+	ordinal, err := strconv.ParseInt(suffix, 10, 32)
 	if err != nil || ordinal < 0 {
 		return 0, false
 	}
-	return ordinal, true
+	return int32(ordinal), true
 }
 
 func isPodReady(pod *corev1.Pod) bool {

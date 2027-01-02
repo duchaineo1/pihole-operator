@@ -30,7 +30,7 @@ const (
 
 	clusterSecretVolume = "cluster-secret"
 	clusterSecretKey    = "cluster_secret"
-	clusterSecretPath   = "/etc/pihole/cluster_secret"
+	clusterSecretPath   = "/etc/pihole/cluster_secret" // #nosec G101 -- a file path, not a credential
 	clusterEnabledEnv   = "FTLCONF_cluster_enabled"
 	clusterMembersEnv   = "FTLCONF_cluster_members"
 	// Pi-hole only reads the secret at startup, so the pods have to follow it.
