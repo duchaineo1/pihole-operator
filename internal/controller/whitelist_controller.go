@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -248,21 +249,10 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	// Update status
-	if lastError != nil && successCount == 0 {
-		meta.SetStatusCondition(&whitelist.Status.Conditions, metav1.Condition{
-			Type:    typeAvailableWhitelist,
-			Status:  metav1.ConditionFalse,
-			Reason:  "ApplyFailed",
-			Message: fmt.Sprintf("Failed to apply: %s", lastError.Error()),
-		})
-	} else {
-		meta.SetStatusCondition(&whitelist.Status.Conditions, metav1.Condition{
-			Type:    typeAvailableWhitelist,
-			Status:  metav1.ConditionTrue,
-			Reason:  "Applied",
-			Message: fmt.Sprintf("Applied to %d Pihole(s)", successCount),
-		})
+	condition, requeueAfter := syncOutcome(typeAvailableWhitelist, successCount, countTargetPods(piholeList.Items),
+		lastError, 5*time.Minute)
+	meta.SetStatusCondition(&whitelist.Status.Conditions, condition)
+	if lastError == nil {
 		now := metav1.Now()
 		whitelist.Status.LastSyncTime = &now
 		domainsCount := len(whitelist.Spec.Domains)
@@ -274,7 +264,7 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	_ = r.Status().Update(ctx, whitelist)
 
-	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // authenticatePihole authenticates with Pi-hole and returns a session ID
@@ -358,6 +348,16 @@ func (r *WhitelistReconciler) getPiholePassword(ctx context.Context, pihole *cac
 }
 
 func (r *WhitelistReconciler) applyWhitelistToPod(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
+	err := r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	if err != nil && isAuthError(err) {
+		log.Info("Auth error detected in applyWhitelistToPod, invalidating SID and retrying")
+		sharedSIDManager.Invalidate(cacheKey)
+		return r.applyWhitelistToPodImpl(ctx, httpClient, baseURL, password, cacheKey, whitelist, log)
+	}
+	return err
+}
+
+func (r *WhitelistReconciler) applyWhitelistToPodImpl(ctx context.Context, httpClient *http.Client, baseURL, password, cacheKey string, whitelist *cachev1alpha1.Whitelist, log logr.Logger) error {
 	sid, err := r.getSID(ctx, httpClient, baseURL, password, cacheKey, log)
 	if err != nil {
 		return fmt.Errorf("failed to get SID: %w", err)
@@ -366,6 +366,9 @@ func (r *WhitelistReconciler) applyWhitelistToPod(ctx context.Context, httpClien
 	// Get existing allow-list domains
 	existingDomains, err := r.getWhitelistDomains(ctx, httpClient, baseURL, sid, log)
 	if err != nil {
+		if isAuthError(err) {
+			return err // Will be caught and retried by wrapper
+		}
 		log.Error(err, "Failed to get existing whitelist domains, will try to add anyway")
 		existingDomains = []WhitelistDomainResponse{}
 	}
@@ -410,6 +413,10 @@ func (r *WhitelistReconciler) getWhitelistDomains(ctx context.Context, httpClien
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, newAuthError(resp.StatusCode)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("get domains failed: status=%d, body=%s", resp.StatusCode, string(body))
@@ -472,6 +479,10 @@ func (r *WhitelistReconciler) addWhitelistDomain(ctx context.Context, httpClient
 		return fmt.Errorf("rate limited")
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return newAuthError(resp.StatusCode)
+	}
+
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("add failed: status=%d, body=%s", resp.StatusCode, string(body))
 	}
@@ -528,6 +539,6 @@ func (r *WhitelistReconciler) removeWhitelistFromPod(ctx context.Context, httpCl
 func (r *WhitelistReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Init()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&cachev1alpha1.Whitelist{}).
+		For(&cachev1alpha1.Whitelist{}, builder.WithPredicates(ignoreStatusUpdates())).
 		Complete(r)
 }

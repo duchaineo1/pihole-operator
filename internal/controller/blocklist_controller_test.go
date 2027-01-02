@@ -29,7 +29,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -345,6 +347,73 @@ var _ = Describe("Blocklist Controller", func() {
 			Expect(bl.Status.LastSyncTime).NotTo(BeNil())
 		})
 
+		It("should run gravity again when an earlier run failed after the source was added", func() {
+			mock.failGravity = true
+			nn := createBlocklist("bl-gravity-retry", cachev1alpha1.BlocklistSpec{
+				Sources:      []string{"https://example.com/list.txt"},
+				Enabled:      true,
+				SyncInterval: 60,
+			})
+			defer deleteBlocklist(nn)
+
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+
+			// Pi-hole now has the source, but gravity never processed it.
+			mock.mu.Lock()
+			mock.failGravity = false
+			mock.existingLists = []PiholeListResponse{
+				{ID: 1, Address: "https://example.com/list.txt", Enabled: true, Status: ptr.To(0)},
+			}
+			mock.mu.Unlock()
+
+			result, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(60 * time.Minute))
+			mock.mu.Lock()
+			Expect(mock.gravityCalls).To(Equal(2))
+			mock.existingLists[0].Status = ptr.To(1)
+			mock.mu.Unlock()
+
+			_, err = doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			Expect(mock.gravityCalls).To(Equal(2), "a processed list must not trigger gravity")
+		})
+
+		It("should report PartiallyApplied and retry when one pod fails", func() {
+			pihole := &cachev1alpha1.Pihole{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: piholeName, Namespace: piholeNS}, pihole)).To(Succeed())
+			pihole.Spec.Size = ptr.To(int32(2))
+			Expect(k8sClient.Update(ctx, pihole)).To(Succeed())
+
+			down := httptest.NewServer(http.NotFoundHandler())
+			down.Close()
+			reconciler.BaseURLOverride[PodCacheKey(piholeNS, piholeName, 1)] = down.URL
+
+			nn := createBlocklist("bl-partial", cachev1alpha1.BlocklistSpec{
+				Sources:      []string{"https://example.com/list.txt"},
+				Enabled:      true,
+				SyncInterval: 60,
+			})
+			defer deleteBlocklist(nn)
+
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
+
+			bl := &cachev1alpha1.Blocklist{}
+			Expect(k8sClient.Get(ctx, nn, bl)).To(Succeed())
+			cond := meta.FindStatusCondition(bl.Status.Conditions, typeAvailableBlocklist)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("PartiallyApplied"))
+			Expect(cond.Message).To(ContainSubstring("1/2"))
+			Expect(bl.Status.LastSyncTime).To(BeNil())
+		})
+
 		It("should set ApplyFailed status when all Piholes fail", func() {
 			mock.failAuth = true
 
@@ -356,8 +425,9 @@ var _ = Describe("Blocklist Controller", func() {
 			defer deleteBlocklist(nn)
 
 			// Single reconcile: adds finalizer, then fails on apply (auth fails)
-			_, err := doReconcile(nn)
+			result, err := doReconcile(nn)
 			Expect(err).NotTo(HaveOccurred()) // reconcile itself doesn't error
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval), "a failure must not wait for syncInterval")
 
 			bl := &cachev1alpha1.Blocklist{}
 			Expect(k8sClient.Get(ctx, nn, bl)).To(Succeed())

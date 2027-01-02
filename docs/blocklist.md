@@ -25,6 +25,10 @@ spec:
 | `description` | — | Human-readable description |
 | `targetNamespaces` | — | Namespaces to search for Pihole instances (see below) |
 
+If a sync does not reach every Pi-hole pod, for example because one is restarting, it is
+retried after 30 seconds. Until then the `Available` condition is `False` with reason
+`PartiallyApplied` or `ApplyFailed`.
+
 ## Cross-namespace targeting
 
 By default a `Blocklist` only targets `Pihole` instances in its own namespace.

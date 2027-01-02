@@ -82,7 +82,7 @@ Pi-hole v6 authenticates API calls with a session ID (SID) and allows only a lim
 
 - **Shared cache.** One session manager, keyed per pod, is shared by all controllers, so a pod is authenticated once and the SID reused (8 minute lifetime).
 - **Backoff.** Failed authentication is throttled with exponential backoff (1s up to 30s) so a wrong password cannot turn into a login storm.
-- **Retry on expiry.** In the Pihole and Blocklist controllers, a `401`/`403` invalidates the cached SID and retries the call once with a fresh session. The Whitelist and PiholeDNSRecord controllers rely on the next reconcile instead.
+- **Retry on expiry.** A `401`/`403` invalidates the cached SID and retries the call once with a fresh session.
 - **Connection reuse.** HTTP clients are cached per pod rather than created per request.
 
 ## Security
