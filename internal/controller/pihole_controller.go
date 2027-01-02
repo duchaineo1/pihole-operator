@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -566,10 +567,9 @@ func (r *PiholeReconciler) reconcileSingleService(ctx context.Context, pihole *p
 
 	if service.Spec.Type != desiredType {
 		log.Info("Updating Service", "Service.Name", service.Name, "oldType", service.Spec.Type, "newType", desiredType)
-		// When changing FROM NodePort to ClusterIP, strip auto-assigned nodePort values;
-		// Kubernetes rejects explicit nodePort values for ClusterIP services.
-		// LoadBalancer services also use nodePort, so no stripping is needed there.
-		if service.Spec.Type == corev1.ServiceTypeNodePort && desiredType == corev1.ServiceTypeClusterIP {
+		// When changing to ClusterIP, strip auto-assigned nodePort values; Kubernetes
+		// rejects explicit nodePort values for ClusterIP services.
+		if desiredType == corev1.ServiceTypeClusterIP {
 			for i := range service.Spec.Ports {
 				service.Spec.Ports[i].NodePort = 0
 			}
@@ -591,6 +591,11 @@ func (r *PiholeReconciler) reconcileSingleService(ctx context.Context, pihole *p
 		log.Info("Updating Service externalTrafficPolicy", "Service.Name", service.Name,
 			"old", service.Spec.ExternalTrafficPolicy, "new", desiredETP)
 		service.Spec.ExternalTrafficPolicy = desiredETP
+		needsUpdate = true
+	}
+
+	if serviceKind == "dns" && syncServicePorts(service, dnsServicePorts(pihole)) {
+		log.Info("Updating Service ports", "Service.Name", service.Name)
 		needsUpdate = true
 	}
 
@@ -1128,6 +1133,55 @@ func desiredExternalTrafficPolicy(pihole *piholev1alpha1.Pihole, serviceKind str
 	return corev1.ServiceExternalTrafficPolicyLocal
 }
 
+// dnsServicePorts returns the ports of the DNS Service. The encrypted DNS ports
+// target a port number, so that changing them does not restart the pods.
+func dnsServicePorts(pihole *piholev1alpha1.Pihole) []corev1.ServicePort {
+	ports := []corev1.ServicePort{
+		{
+			Name:       "dns-tcp",
+			Protocol:   corev1.ProtocolTCP,
+			Port:       53,
+			TargetPort: intstr.FromString("dns-tcp"),
+		},
+		{
+			Name:       "dns-udp",
+			Protocol:   corev1.ProtocolUDP,
+			Port:       53,
+			TargetPort: intstr.FromString("dns-udp"),
+		},
+	}
+	if pihole.Spec.EncryptedDNS != nil && pihole.Spec.EncryptedDNS.Enabled {
+		ports = append(ports,
+			corev1.ServicePort{Name: "dot", Protocol: corev1.ProtocolTCP, Port: 853, TargetPort: intstr.FromInt32(853)},
+			corev1.ServicePort{Name: "doq", Protocol: corev1.ProtocolUDP, Port: 853, TargetPort: intstr.FromInt32(853)},
+		)
+	}
+	return ports
+}
+
+// syncServicePorts makes the Service have the desired ports, identified by name,
+// and reports whether anything changed. Node ports that were already assigned are kept.
+func syncServicePorts(service *corev1.Service, desired []corev1.ServicePort) bool {
+	changed := len(service.Spec.Ports) != len(desired)
+	for i := range desired {
+		j := slices.IndexFunc(service.Spec.Ports, func(p corev1.ServicePort) bool { return p.Name == desired[i].Name })
+		if j < 0 {
+			changed = true
+			continue
+		}
+		current := service.Spec.Ports[j]
+		desired[i].NodePort = current.NodePort
+		if current.Protocol != desired[i].Protocol || current.Port != desired[i].Port ||
+			current.TargetPort != desired[i].TargetPort {
+			changed = true
+		}
+	}
+	if changed {
+		service.Spec.Ports = desired
+	}
+	return changed
+}
+
 func (r *PiholeReconciler) serviceForPihole(
 	pihole *piholev1alpha1.Pihole, serviceKind, activePod string) (*corev1.Service, error) {
 
@@ -1180,20 +1234,7 @@ func (r *PiholeReconciler) serviceForPihole(
 				LoadBalancerIP:        lbIP,
 				ExternalTrafficPolicy: desiredExternalTrafficPolicy(pihole, serviceKind, serviceType),
 				Selector:              labels,
-				Ports: []corev1.ServicePort{
-					{
-						Name:       "dns-tcp",
-						Protocol:   corev1.ProtocolTCP,
-						Port:       53,
-						TargetPort: intstr.FromString("dns-tcp"),
-					},
-					{
-						Name:       "dns-udp",
-						Protocol:   corev1.ProtocolUDP,
-						Port:       53,
-						TargetPort: intstr.FromString("dns-udp"),
-					},
-				},
+				Ports:                 dnsServicePorts(pihole),
 			},
 		}
 	} else {

@@ -35,6 +35,7 @@ The operator creates a StatefulSet (one PVC per pod), DNS, Web and headless Serv
 | `ingress` | — | Ingress configuration for the web UI (see [TLS](tls.md)) |
 | `tls` | — | TLS verification settings for Pi-hole API communication (see [TLS](tls.md)) |
 | `serverTLS` | — | TLS certificate for Pi-hole's own HTTPS endpoint (see [TLS](tls.md)) |
+| `encryptedDNS.enabled` | `false` | Expose DNS-over-TLS and DNS-over-QUIC on the DNS Service (Pi-hole v7, see [TLS](tls.md#encrypted-dns-specencrypteddns)) |
 | `clustering.enabled` | `false` | Let the pods replicate settings, lists and DNS records themselves (Pi-hole v7, at most 8 pods, see [Clustering](#clustering)) |
 
 > **Service drift detection:** If you change `dnsServiceType`, `webServiceType`, `dnsLoadBalancerIP`, `dnsExternalTrafficPolicy`, or `webLoadBalancerIP` after the Pihole resource is created, the operator automatically detects the difference and updates the existing Service on the next reconcile. No manual deletion of the Service is required.
@@ -201,3 +202,6 @@ kubectl get pihole <name> -o jsonpath='{.status.conditions[?(@.type=="Clustered"
 With Pi-hole v6 the condition reports `Unsupported` and the operator keeps writing to every pod.
 
 Enabling or disabling clustering and changing `size` restart the pods one at a time.
+
+Pi-hole's cluster page shows "passwords not synced". This is expected: the operator sets the same
+admin password on every pod through an environment variable, so Pi-hole does not replicate it.

@@ -130,6 +130,18 @@ spec:
                 - NodePort
                 - LoadBalancer
                 type: string
+              encryptedDNS:
+                description: EncryptedDNS exposes DNS-over-TLS and DNS-over-QUIC to
+                  clients (Pi-hole v7 or later).
+                properties:
+                  enabled:
+                    default: false
+                    description: |-
+                      Enabled exposes DNS-over-TLS and DNS-over-QUIC (port 853, TCP and UDP) on the
+                      DNS Service. Requires Pi-hole v7; older versions do not answer on that port.
+                      Set serverTLS too, because most clients reject Pi-hole's self-signed certificate.
+                    type: boolean
+                type: object
               image:
                 default: docker.io/pihole/pihole:2025.11.0
                 description: Image is the Pi-hole container image to use

@@ -61,3 +61,29 @@ spec:
 | `serverTLS.secretName` | — | Name of the Secret containing the TLS certificate and key |
 | `serverTLS.certKey` | `tls.crt` | Key within the Secret holding the PEM certificate chain |
 | `serverTLS.keyKey` | `tls.key` | Key within the Secret holding the PEM private key |
+
+## Encrypted DNS (`spec.encryptedDNS`)
+
+Pi-hole v7 can answer DNS-over-TLS (DoT) and DNS-over-QUIC (DoQ). To expose them on port 853
+(TCP and UDP) of the DNS Service:
+
+```yaml
+spec:
+  image: docker.io/pihole/pihole:beta-v7
+  dnsServiceType: LoadBalancer
+  encryptedDNS:
+    enabled: true
+  serverTLS:
+    secretName: pihole-tls
+```
+
+Pi-hole uses the `serverTLS` certificate for this. Without it, Pi-hole's self-signed certificate
+is used, which most clients reject. The certificate must be valid for the name that clients
+connect to, and that name must resolve to the DNS Service's IP. This is the name to enter as
+"Private DNS" on Android.
+
+With `dnsServiceType: NodePort` the ports get a random node port, which most clients cannot use,
+so use `LoadBalancer`. Pi-hole v6 does not answer on port 853.
+
+Enabling or disabling this only changes the Service and does not restart the pods. Plain DNS on
+port 53 stays available.
