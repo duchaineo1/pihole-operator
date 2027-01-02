@@ -22,3 +22,7 @@ spec:
 | `domains` | (required) | List of domains to whitelist (1–1000) |
 | `enabled` | `true` | Whether the whitelist is active |
 | `description` | — | Human-readable description |
+
+If a sync does not reach every Pi-hole pod, for example because one is restarting, it is
+retried after 30 seconds. Until then the `Available` condition is `False` with reason
+`PartiallyApplied` or `ApplyFailed`.

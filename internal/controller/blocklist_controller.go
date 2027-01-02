@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -73,6 +74,9 @@ type PiholeListResponse struct {
 	Address string `json:"address"`
 	Enabled bool   `json:"enabled"`
 	Comment string `json:"comment"`
+	// Status is how the last gravity run handled the list. 0 means that gravity
+	// has not processed it yet.
+	Status *int `json:"status,omitempty"`
 }
 
 // PiholeListsWrapper wraps the lists response
@@ -240,28 +244,16 @@ func (r *BlocklistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	// Update status
-	if lastError != nil && successCount == 0 {
-		meta.SetStatusCondition(&blocklist.Status.Conditions, metav1.Condition{
-			Type:    typeAvailableBlocklist,
-			Status:  metav1.ConditionFalse,
-			Reason:  "ApplyFailed",
-			Message: fmt.Sprintf("Failed to apply: %s", lastError.Error()),
-		})
-	} else {
-		meta.SetStatusCondition(&blocklist.Status.Conditions, metav1.Condition{
-			Type:    typeAvailableBlocklist,
-			Status:  metav1.ConditionTrue,
-			Reason:  "Applied",
-			Message: fmt.Sprintf("Applied to %d Pihole(s)", successCount),
-		})
+	condition, requeueAfter := syncOutcome(typeAvailableBlocklist, successCount, countTargetPods(piholes),
+		lastError, time.Duration(blocklist.Spec.SyncInterval)*time.Minute)
+	meta.SetStatusCondition(&blocklist.Status.Conditions, condition)
+	if lastError == nil {
 		now := metav1.Now()
 		blocklist.Status.LastSyncTime = &now
 	}
 
 	_ = r.Status().Update(ctx, blocklist)
 
-	requeueAfter := time.Duration(blocklist.Spec.SyncInterval) * time.Minute
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
@@ -398,10 +390,13 @@ func (r *BlocklistReconciler) applyBlocklistToPodImpl(ctx context.Context, httpC
 				if existing.Enabled != blocklist.Spec.Enabled {
 					log.Info("Updating blocklist enabled status", "source", source, "enabled", blocklist.Spec.Enabled)
 					if err := r.updateBlocklistSource(ctx, httpClient, baseURL, sid, existing.ID, source, blocklist, log); err != nil {
-						log.Error(err, "Failed to update blocklist", "source", source)
-					} else {
-						modified = true
+						return fmt.Errorf("failed to update source %s: %w", source, err)
 					}
+					modified = true
+				} else if existing.Enabled && existing.Status != nil && *existing.Status == 0 {
+					// Added earlier, but gravity failed or was interrupted.
+					log.Info("Blocklist source was never processed by gravity", "source", source)
+					modified = true
 				}
 				break
 			}
@@ -656,6 +651,6 @@ func (r *BlocklistReconciler) removeBlocklistFromPod(ctx context.Context, httpCl
 func (r *BlocklistReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Init()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&cachev1alpha1.Blocklist{}).
+		For(&cachev1alpha1.Blocklist{}, builder.WithPredicates(ignoreStatusUpdates())).
 		Complete(r)
 }

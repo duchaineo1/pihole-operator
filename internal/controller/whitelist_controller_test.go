@@ -48,6 +48,7 @@ type mockWhitelistAPI struct {
 	deletedDomains  []string
 	failAuth        bool
 	failAdd         bool
+	expireSession   bool // reject the next request with 401, as after a Pi-hole restart
 }
 
 func (m *mockWhitelistAPI) handler() http.HandlerFunc {
@@ -70,6 +71,11 @@ func (m *mockWhitelistAPI) handler() http.HandlerFunc {
 			json.NewEncoder(w).Encode(resp)
 
 		case r.URL.Path == "/api/domains/allow/exact" && r.Method == "GET":
+			if m.expireSession {
+				m.expireSession = false
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			wrapper := WhitelistDomainsWrapper{Domains: m.existingDomains}
 			json.NewEncoder(w).Encode(wrapper)
 
@@ -280,6 +286,22 @@ var _ = Describe("Whitelist Controller", func() {
 			Expect(wl.Status.DomainsCount).To(Equal(int32(2)))
 		})
 
+		It("should authenticate again when the session has expired", func() {
+			mock.expireSession = true
+			nn := createWhitelist("wl-expired", cachev1alpha1.WhitelistSpec{
+				Domains: []string{"expired.example"},
+				Enabled: true,
+			})
+			defer deleteWhitelist(nn)
+
+			result, err := doReconcile(nn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			Expect(mock.addedDomains).To(ConsistOf("expired.example"))
+		})
+
 		It("should set ApplyFailed status when auth fails", func() {
 			mock.failAuth = true
 
@@ -291,7 +313,7 @@ var _ = Describe("Whitelist Controller", func() {
 
 			result, err := doReconcile(nn)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+			Expect(result.RequeueAfter).To(Equal(syncRetryInterval))
 
 			wl := &cachev1alpha1.Whitelist{}
 			Expect(k8sClient.Get(ctx, nn, wl)).To(Succeed())
