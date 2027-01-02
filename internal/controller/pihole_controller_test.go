@@ -1846,7 +1846,7 @@ var _ = Describe("Web pod selection helpers", func() {
 	It("should parse StatefulSet ordinals only for the matching name", func() {
 		ordinal, ok := podOrdinal("pihole", "pihole-2")
 		Expect(ok).To(BeTrue())
-		Expect(ordinal).To(Equal(2))
+		Expect(ordinal).To(Equal(int32(2)))
 
 		for _, name := range []string{"pihole-lb-0", "pihole-", "other-0", "pihole-x"} {
 			_, ok := podOrdinal("pihole", name)

@@ -164,19 +164,7 @@ func applyServerTLS(template *corev1.PodTemplateSpec, pihole *piholev1alpha1.Pih
 		changed = true
 	}
 
-	if template.Annotations[serverTLSHashAnnotation] != hash {
-		if hash == "" {
-			delete(template.Annotations, serverTLSHashAnnotation)
-		} else {
-			if template.Annotations == nil {
-				template.Annotations = map[string]string{}
-			}
-			template.Annotations[serverTLSHashAnnotation] = hash
-		}
-		changed = true
-	}
-
-	return changed
+	return setTemplateAnnotation(template, serverTLSHashAnnotation, hash) || changed
 }
 
 // serverTLSSecretToPiholes maps a Secret to the Piholes serving its certificate,

@@ -92,6 +92,19 @@ spec:
                 required:
                 - name
                 type: object
+              clustering:
+                description: Clustering configures Pi-hole's built-in clustering (Pi-hole
+                  v7 or later).
+                properties:
+                  enabled:
+                    default: false
+                    description: |-
+                      Enabled lets the Pi-hole pods replicate settings, lists and local DNS records
+                      between themselves, instead of the operator writing to every pod. Changes made
+                      in the web UI then reach every pod too. Requires Pi-hole v7; with an older
+                      image the operator keeps writing to every pod.
+                    type: boolean
+                type: object
               dnsExternalTrafficPolicy:
                 default: Local
                 description: |-
@@ -320,6 +333,10 @@ spec:
                 - LoadBalancer
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: a Pi-hole cluster can have at most 8 pods
+              rule: '!has(self.clustering) || !has(self.clustering.enabled) || !self.clustering.enabled
+                || !has(self.size) || self.size <= 8'
           status:
             description: status defines the observed state of Pihole
             properties:
