@@ -352,6 +352,29 @@ var _ = Describe("Whitelist Controller", func() {
 		})
 	})
 
+	It("should not change a pod's lists while gravity is running on it", func() {
+		setupPihole()
+		defer cleanupPihole()
+		nn := createWhitelist("wl-gravity-lock", cachev1alpha1.WhitelistSpec{Domains: []string{"locked.example"}, Enabled: true})
+		defer deleteWhitelist(nn)
+		added := func() int {
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			return len(mock.addedDomains)
+		}
+
+		unlock := lockPodLists(PodCacheKey(piholeNS, piholeName, 0))
+		done := make(chan error, 1)
+		go func() {
+			_, err := doReconcile(nn)
+			done <- err
+		}()
+		Consistently(added, "300ms").Should(BeZero())
+		unlock()
+		Eventually(done, "5s").Should(Receive(Not(HaveOccurred())))
+		Expect(added()).To(Equal(1))
+	})
+
 	Context("Not-found Whitelist", func() {
 		It("should return cleanly", func() {
 			nn := types.NamespacedName{Name: "does-not-exist", Namespace: piholeNS}

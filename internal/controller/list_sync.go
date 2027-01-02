@@ -2,9 +2,10 @@ package controller
 
 import (
 	"fmt"
+	"net/http"
+	"sync"
 	"time"
 
-	cachev1alpha1 "github.com/duchaineo1/pihole-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -13,19 +14,26 @@ import (
 // every pod is retried, for example because a pod was restarting.
 const syncRetryInterval = 30 * time.Second
 
-// countTargetPods returns the number of pods across all given Piholes. It is
-// independent of per-Pihole errors, so a Pihole that fails before its pods are
-// visited still counts as missing.
-func countTargetPods(piholes []cachev1alpha1.Pihole) int {
-	total := 0
-	for i := range piholes {
-		if size := piholes[i].Spec.Size; size != nil {
-			total += int(*size)
-		} else {
-			total++
-		}
+// removalTimeout is how long removing a deleted resource's entries from Pi-hole
+// is retried. After that the resource is released anyway, so that a Pi-hole that
+// is down for good cannot block the deletion forever.
+const removalTimeout = 5 * time.Minute
+
+// retryRemoval reports whether a failed removal should be tried again.
+func retryRemoval(deletedAt *metav1.Time, err error) bool {
+	return err != nil && deletedAt != nil && time.Since(deletedAt.Time) < removalTimeout
+}
+
+// checkRemoved turns the response to a DELETE request into an error unless the
+// entry is gone. An entry that did not exist counts as removed.
+func checkRemoved(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent, http.StatusNotFound:
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return newAuthError(resp.StatusCode)
 	}
-	return total
+	return fmt.Errorf("delete failed: status=%d", resp.StatusCode)
 }
 
 // syncOutcome returns the Available condition and requeue delay for a sync that
@@ -54,4 +62,21 @@ func syncOutcome(conditionType string, succeeded, total int, lastErr error, resy
 // Annotation changes still pass, so a sync can be forced by hand.
 func ignoreStatusUpdates() predicate.Predicate {
 	return predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{})
+}
+
+// gravityTimeout bounds a gravity run. Pi-hole streams its output until it is done,
+// which takes minutes for large lists on slow hardware.
+const gravityTimeout = 5 * time.Minute
+
+var podListLocks sync.Map // pod cache key -> *sync.Mutex
+
+// lockPodLists serializes changes to a pod's lists and domains across all
+// controllers, and returns the function to unlock them. Gravity rebuilds the
+// database from a copy, so Pi-hole accepts a change made during a run but loses
+// it when the copy is swapped in.
+func lockPodLists(cacheKey string) func() {
+	lock, _ := podListLocks.LoadOrStore(cacheKey, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
