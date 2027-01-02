@@ -38,6 +38,11 @@ spec:
 Works with cert-manager: create a `Certificate` resource targeting the Pi-hole service,
 then reference the resulting secret here.
 
+Pi-hole needs the certificate and private key in a single PEM file, so the operator
+combines them into a Secret it manages, `<pihole-name>-server-tls-pem`. When the source
+Secret changes (for example on renewal), the operator updates it and performs a rolling
+restart of the Pi-hole pods. With `size: 1`, DNS is briefly unavailable during that restart.
+
 Pair with `spec.tls` for full end-to-end verification:
 
 ```yaml

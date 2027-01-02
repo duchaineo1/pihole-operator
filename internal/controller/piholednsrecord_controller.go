@@ -57,10 +57,7 @@ func (r *PiholeDNSRecordReconciler) httpClientForPihole(ctx context.Context, pih
 		return nil, err
 	}
 
-	cacheKey := fmt.Sprintf("%s/%s", pihole.Namespace, pihole.Name)
-	return sharedHTTPClientCache.Get(cacheKey, func() *http.Client {
-		return buildHTTPClient(buildTLSConfig(pihole.Spec.TLS, caData))
-	}), nil
+	return sharedHTTPClientCache.Get(pihole, caData), nil
 }
 
 // +kubebuilder:rbac:groups=pihole-operator.org,resources=piholednsrecords,verbs=get;list;watch;create;update;patch;delete

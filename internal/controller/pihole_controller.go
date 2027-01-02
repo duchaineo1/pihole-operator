@@ -53,6 +53,8 @@ import (
 
 const (
 	typeAvailablePihole = "Available"
+
+	defaultPiholeImage = "docker.io/pihole/pihole:2025.11.0"
 )
 
 // PiholeReconciler reconciles a Pihole object
@@ -137,10 +139,25 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	serverTLSHash, err := r.reconcileServerTLS(ctx, pihole)
+	if err != nil {
+		log.Error(err, "Failed to reconcile serverTLS")
+		meta.SetStatusCondition(&pihole.Status.Conditions, metav1.Condition{
+			Type:    typeAvailablePihole,
+			Status:  metav1.ConditionFalse,
+			Reason:  "ServerTLSNotReady",
+			Message: err.Error(),
+		})
+		if statusErr := r.Status().Update(ctx, pihole); statusErr != nil {
+			log.Error(statusErr, "Failed to update pihole status")
+		}
+		return ctrl.Result{}, err
+	}
+
 	found := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: pihole.Name, Namespace: pihole.Namespace}, found)
 	if err != nil && apierrors.IsNotFound(err) {
-		sts, err := r.statefulSetForPihole(pihole)
+		sts, err := r.statefulSetForPihole(pihole, serverTLSHash)
 		if err != nil {
 			log.Error(err, "Failed to define new StatefulSet resource for pihole")
 			meta.SetStatusCondition(&pihole.Status.Conditions, metav1.Condition{
@@ -188,10 +205,7 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		needsUpdate = true
 	}
 
-	desiredImage := "docker.io/pihole/pihole:2025.11.0"
-	if pihole.Spec.Image != "" {
-		desiredImage = pihole.Spec.Image
-	}
+	desiredImage := getEnvOrDefault(pihole.Spec.Image, defaultPiholeImage)
 	if len(found.Spec.Template.Spec.Containers) > 0 && found.Spec.Template.Spec.Containers[0].Image != desiredImage {
 		found.Spec.Template.Spec.Containers[0].Image = desiredImage
 		needsUpdate = true
@@ -269,116 +283,9 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
-	// Reconcile server TLS volume, volumeMount, and env vars
-	if len(found.Spec.Template.Spec.Containers) > 0 {
-		desiredCertKey := ""
-		desiredKeyKey := ""
-		desiredSecretName := ""
-		if pihole.Spec.ServerTLS != nil {
-			desiredCertKey = pihole.Spec.ServerTLS.CertKey
-			if desiredCertKey == "" {
-				desiredCertKey = "tls.crt"
-			}
-			desiredKeyKey = pihole.Spec.ServerTLS.KeyKey
-			if desiredKeyKey == "" {
-				desiredKeyKey = "tls.key"
-			}
-			desiredSecretName = pihole.Spec.ServerTLS.SecretName
-		}
-
-		// Reconcile the server-tls volume
-		volIdx := -1
-		for i, v := range found.Spec.Template.Spec.Volumes {
-			if v.Name == "server-tls" {
-				volIdx = i
-				break
-			}
-		}
-		if desiredSecretName != "" {
-			desiredVol := corev1.Volume{
-				Name: "server-tls",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: desiredSecretName,
-					},
-				},
-			}
-			if volIdx < 0 {
-				found.Spec.Template.Spec.Volumes = append(found.Spec.Template.Spec.Volumes, desiredVol)
-				needsUpdate = true
-			} else if found.Spec.Template.Spec.Volumes[volIdx].VolumeSource.Secret == nil ||
-				found.Spec.Template.Spec.Volumes[volIdx].VolumeSource.Secret.SecretName != desiredSecretName {
-				found.Spec.Template.Spec.Volumes[volIdx] = desiredVol
-				needsUpdate = true
-			}
-		} else if volIdx >= 0 {
-			// serverTLS removed — drop the volume
-			found.Spec.Template.Spec.Volumes = append(
-				found.Spec.Template.Spec.Volumes[:volIdx],
-				found.Spec.Template.Spec.Volumes[volIdx+1:]...)
-			needsUpdate = true
-		}
-
-		// Reconcile the server-tls volumeMount
-		vmIdx := -1
-		for i, vm := range found.Spec.Template.Spec.Containers[0].VolumeMounts {
-			if vm.Name == "server-tls" {
-				vmIdx = i
-				break
-			}
-		}
-		if desiredSecretName != "" {
-			if vmIdx < 0 {
-				found.Spec.Template.Spec.Containers[0].VolumeMounts = append(
-					found.Spec.Template.Spec.Containers[0].VolumeMounts,
-					corev1.VolumeMount{
-						Name:      "server-tls",
-						MountPath: "/etc/pihole/tls",
-						ReadOnly:  true,
-					},
-				)
-				needsUpdate = true
-			}
-		} else if vmIdx >= 0 {
-			found.Spec.Template.Spec.Containers[0].VolumeMounts = append(
-				found.Spec.Template.Spec.Containers[0].VolumeMounts[:vmIdx],
-				found.Spec.Template.Spec.Containers[0].VolumeMounts[vmIdx+1:]...)
-			needsUpdate = true
-		}
-
-		// Reconcile FTLCONF_webserver_tls_cert and FTLCONF_webserver_tls_key env vars
-		desiredCertPath := ""
-		desiredKeyPath := ""
-		if desiredSecretName != "" {
-			desiredCertPath = fmt.Sprintf("/etc/pihole/tls/%s", desiredCertKey)
-			desiredKeyPath = fmt.Sprintf("/etc/pihole/tls/%s", desiredKeyKey)
-		}
-		currentCertPath := ""
-		currentKeyPath := ""
-		for _, e := range found.Spec.Template.Spec.Containers[0].Env {
-			if e.Name == "FTLCONF_webserver_tls_cert" {
-				currentCertPath = e.Value
-			}
-			if e.Name == "FTLCONF_webserver_tls_key" {
-				currentKeyPath = e.Value
-			}
-		}
-		if currentCertPath != desiredCertPath || currentKeyPath != desiredKeyPath {
-			newEnv := make([]corev1.EnvVar, 0, len(found.Spec.Template.Spec.Containers[0].Env))
-			for _, e := range found.Spec.Template.Spec.Containers[0].Env {
-				if e.Name != "FTLCONF_webserver_tls_cert" && e.Name != "FTLCONF_webserver_tls_key" {
-					newEnv = append(newEnv, e)
-				}
-			}
-			if desiredSecretName != "" {
-				newEnv = append(newEnv,
-					corev1.EnvVar{Name: "FTLCONF_webserver_tls_cert", Value: desiredCertPath},
-					corev1.EnvVar{Name: "FTLCONF_webserver_tls_key", Value: desiredKeyPath},
-				)
-			}
-			found.Spec.Template.Spec.Containers[0].Env = newEnv
-			needsUpdate = true
-		}
+	if len(found.Spec.Template.Spec.Containers) > 0 &&
+		applyServerTLS(&found.Spec.Template, pihole, serverTLSHash) {
+		needsUpdate = true
 	}
 
 	// Reconcile the admin password secretKeyRef. When adminPasswordSecretRef is added or
@@ -486,10 +393,7 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 		// Use cached HTTP client to avoid creating new connection pools on every reconcile
 		caData, _ := getCAData(ctx, r.Client, pihole.Namespace, pihole.Spec.TLS)
-		cacheKey := fmt.Sprintf("%s/%s-stats", pihole.Namespace, pihole.Name)
-		httpClient := sharedHTTPClientCache.Get(cacheKey, func() *http.Client {
-			return buildHTTPClient(buildTLSConfig(pihole.Spec.TLS, caData))
-		})
+		httpClient := sharedHTTPClientCache.Get(pihole, caData)
 
 		// Use shared SID manager to avoid creating new sessions on every stats fetch
 		sidCacheKey := PodCacheKey(pihole.Namespace, pihole.Name, 0)
@@ -876,8 +780,8 @@ func (r *PiholeReconciler) headlessServiceForPihole(pihole *piholev1alpha1.Pihol
 }
 
 func (r *PiholeReconciler) statefulSetForPihole(
-	pihole *piholev1alpha1.Pihole) (*appsv1.StatefulSet, error) {
-	image := "docker.io/pihole/pihole:2025.11.0"
+	pihole *piholev1alpha1.Pihole, serverTLSHash string) (*appsv1.StatefulSet, error) {
+	image := getEnvOrDefault(pihole.Spec.Image, defaultPiholeImage)
 
 	replicas := int32(1)
 	if pihole.Spec.Size != nil {
@@ -1043,50 +947,7 @@ func (r *PiholeReconciler) statefulSetForPihole(
 		)
 	}
 
-	// Mount server TLS certificate when configured
-	if pihole.Spec.ServerTLS != nil {
-		certKey := pihole.Spec.ServerTLS.CertKey
-		if certKey == "" {
-			certKey = "tls.crt"
-		}
-		keyKey := pihole.Spec.ServerTLS.KeyKey
-		if keyKey == "" {
-			keyKey = "tls.key"
-		}
-
-		// Mount the TLS secret as a volume
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name: "server-tls",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: pihole.Spec.ServerTLS.SecretName,
-				},
-			},
-		})
-
-		// Mount the volume into the pihole container
-		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(
-			sts.Spec.Template.Spec.Containers[0].VolumeMounts,
-			corev1.VolumeMount{
-				Name:      "server-tls",
-				MountPath: "/etc/pihole/tls",
-				ReadOnly:  true,
-			},
-		)
-
-		// Set FTLCONF env vars to point Pi-hole at the mounted cert and key
-		sts.Spec.Template.Spec.Containers[0].Env = append(
-			sts.Spec.Template.Spec.Containers[0].Env,
-			corev1.EnvVar{
-				Name:  "FTLCONF_webserver_tls_cert",
-				Value: fmt.Sprintf("/etc/pihole/tls/%s", certKey),
-			},
-			corev1.EnvVar{
-				Name:  "FTLCONF_webserver_tls_key",
-				Value: fmt.Sprintf("/etc/pihole/tls/%s", keyKey),
-			},
-		)
-	}
+	applyServerTLS(&sts.Spec.Template, pihole, serverTLSHash)
 
 	// Set resource requests/limits if specified
 	if pihole.Spec.Resources != nil {
@@ -1515,6 +1376,8 @@ func (r *PiholeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(podToPihole),
 			builder.WithPredicates(podReadinessChanged())).
+		Watches(&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.serverTLSSecretToPiholes)).
 		Complete(r)
 }
 
