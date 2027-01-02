@@ -58,6 +58,14 @@ Pi-hole stores web sessions in memory per pod, so the web Service selects exactl
 
 The controller watches its pods (the cache is limited to operator-managed pods) and reconciles when one's readiness changes. It keeps the current pod while it is Ready and otherwise moves to the lowest-ordinal Ready pod. If no pod is Ready, the selector is left unchanged.
 
+### Clustering
+
+Pi-hole v6 pods know nothing about each other, so the configuration controllers write to every pod. Pi-hole v7 can replicate settings, lists and local DNS records itself. With `spec.clustering.enabled`, the Pihole controller gives the pods a shared secret (`<name>-cluster-secret`) and the member list, and asks Pi-hole whether the cluster is running.
+
+Only once Pi-hole confirms that (`Clustered` condition) do the configuration controllers write to a single pod. Otherwise, for example with a v6 image or right after a spec change, they keep writing to every pod. `podTargets` is the only place that makes this choice.
+
+The single pod is the one behind the web Service. Pi-hole replicates lists as a whole and the latest edit wins, so writing to the pod that users edit on avoids conflicting changes.
+
 ### Why a StatefulSet
 
 Pi-hole keeps its state (gravity database, settings) on local disk, and every replica is independent. Two consequences follow:

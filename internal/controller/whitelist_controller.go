@@ -154,7 +154,14 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 					continue
 				}
 
-				for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+				targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
+				if err != nil {
+					log.Error(err, "Failed to select pods", "pihole", pihole.Name)
+					removeErr = err
+					continue
+				}
+
+				for _, target := range targets {
 					if err := r.removeWhitelistFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
 						log.Error(err, "Failed to remove whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
 						removeErr = err
@@ -221,7 +228,14 @@ func (r *WhitelistReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			continue
 		}
 
-		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+		targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
+		if err != nil {
+			log.Error(err, "Failed to select pods", "pihole", pihole.Name)
+			lastError = err
+			continue
+		}
+
+		for _, target := range targets {
 			if err := r.applyWhitelistToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, whitelist, log); err != nil {
 				log.Error(err, "Failed to apply whitelist", "pihole", pihole.Name, "pod", target.Ordinal)
 				lastError = err

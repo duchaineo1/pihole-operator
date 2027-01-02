@@ -89,7 +89,19 @@ type PiholeServerTLSConfig struct {
 	KeyKey string `json:"keyKey,omitempty"`
 }
 
+// PiholeClusteringConfig configures Pi-hole's built-in clustering.
+type PiholeClusteringConfig struct {
+	// Enabled lets the Pi-hole pods replicate settings, lists and local DNS records
+	// between themselves, instead of the operator writing to every pod. Changes made
+	// in the web UI then reach every pod too. Requires Pi-hole v7; with an older
+	// image the operator keeps writing to every pod.
+	// +optional
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled,omitempty"`
+}
+
 // PiholeSpec defines the desired state of Pihole
+// +kubebuilder:validation:XValidation:rule="!has(self.clustering) || !has(self.clustering.enabled) || !self.clustering.enabled || !has(self.size) || self.size <= 8",message="a Pi-hole cluster can have at most 8 pods"
 type PiholeSpec struct {
 	// Size defines the number of Pi-hole instances. Each instance gets its own
 	// persistent storage. Instances are kept in sync by the operator.
@@ -181,6 +193,10 @@ type PiholeSpec struct {
 	// Pairs with spec.tls for full end-to-end TLS configuration.
 	// +optional
 	ServerTLS *PiholeServerTLSConfig `json:"serverTLS,omitempty"`
+
+	// Clustering configures Pi-hole's built-in clustering (Pi-hole v7 or later).
+	// +optional
+	Clustering *PiholeClusteringConfig `json:"clustering,omitempty"`
 }
 
 // PiholeIngress defines Ingress configuration for the Pi-hole web UI

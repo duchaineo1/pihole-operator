@@ -159,7 +159,13 @@ func (r *PiholeDNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				continue
 			}
 
-			for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+			targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
+			if err != nil {
+				log.Error(err, "Failed to select pods", "pihole", pihole.Name)
+				continue
+			}
+
+			for _, target := range targets {
 				if err := r.removeEntryFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord.Spec.RecordType, lastApplied, log); err != nil {
 					log.Error(err, "Failed to remove old DNS entry", "pihole", pihole.Name, "pod", target.Ordinal, "entry", lastApplied)
 				}
@@ -193,7 +199,14 @@ func (r *PiholeDNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			continue
 		}
 
-		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+		targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
+		if err != nil {
+			log.Error(err, "Failed to select pods", "pihole", pihole.Name)
+			lastError = err
+			continue
+		}
+
+		for _, target := range targets {
 			added, err := r.applyDNSRecordToPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord, log)
 			if err != nil {
 				log.Error(err, "Failed to apply DNS record", "pihole", pihole.Name, "pod", target.Ordinal)
@@ -328,7 +341,14 @@ func (r *PiholeDNSRecordReconciler) reconcileDelete(ctx context.Context, dnsReco
 			continue
 		}
 
-		for _, target := range podTargets(&pihole, r.BaseURLOverride) {
+		targets, err := podTargets(ctx, r.Client, &pihole, r.BaseURLOverride)
+		if err != nil {
+			log.Error(err, "Failed to select pods", "pihole", pihole.Name)
+			removeErr = err
+			continue
+		}
+
+		for _, target := range targets {
 			if err := r.removeEntryFromPod(ctx, httpClient, target.BaseURL, password, target.CacheKey, dnsRecord.Spec.RecordType, entry, log); err != nil {
 				log.Error(err, "Failed to remove DNS record", "pihole", pihole.Name, "pod", target.Ordinal)
 				removeErr = err

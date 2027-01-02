@@ -154,10 +154,16 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	clusterSecretHash, err := r.reconcileClusterSecret(ctx, pihole)
+	if err != nil {
+		log.Error(err, "Failed to reconcile clustering")
+		return ctrl.Result{}, err
+	}
+
 	found := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: pihole.Name, Namespace: pihole.Namespace}, found)
 	if err != nil && apierrors.IsNotFound(err) {
-		sts, err := r.statefulSetForPihole(pihole, serverTLSHash)
+		sts, err := r.statefulSetForPihole(pihole, serverTLSHash, clusterSecretHash)
 		if err != nil {
 			log.Error(err, "Failed to define new StatefulSet resource for pihole")
 			meta.SetStatusCondition(&pihole.Status.Conditions, metav1.Condition{
@@ -287,6 +293,10 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		applyServerTLS(&found.Spec.Template, pihole, serverTLSHash) {
 		needsUpdate = true
 	}
+	if len(found.Spec.Template.Spec.Containers) > 0 &&
+		applyClustering(&found.Spec.Template, pihole, clusterSecretHash) {
+		needsUpdate = true
+	}
 
 	// Reconcile the admin password secretKeyRef. When adminPasswordSecretRef is added or
 	// removed, the env var source must be updated so pods restart and pick up the new password.
@@ -408,6 +418,8 @@ func (r *PiholeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		} else {
 			log.Info("Could not fetch Pi-hole stats (non-fatal)", "error", statsErr)
 		}
+
+		r.updateClusterCondition(ctx, pihole, httpClient, password, log)
 	} else {
 		log.Info("Could not read admin password for stats fetch (non-fatal)", "error", pwErr)
 	}
@@ -780,7 +792,7 @@ func (r *PiholeReconciler) headlessServiceForPihole(pihole *piholev1alpha1.Pihol
 }
 
 func (r *PiholeReconciler) statefulSetForPihole(
-	pihole *piholev1alpha1.Pihole, serverTLSHash string) (*appsv1.StatefulSet, error) {
+	pihole *piholev1alpha1.Pihole, serverTLSHash, clusterSecretHash string) (*appsv1.StatefulSet, error) {
 	image := getEnvOrDefault(pihole.Spec.Image, defaultPiholeImage)
 
 	replicas := int32(1)
@@ -948,6 +960,7 @@ func (r *PiholeReconciler) statefulSetForPihole(
 	}
 
 	applyServerTLS(&sts.Spec.Template, pihole, serverTLSHash)
+	applyClustering(&sts.Spec.Template, pihole, clusterSecretHash)
 
 	// Set resource requests/limits if specified
 	if pihole.Spec.Resources != nil {
